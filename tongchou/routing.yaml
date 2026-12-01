@@ -1,0 +1,192 @@
+# 统筹 /tongchou 的执行者清单和路由表。
+# 按你自己有的订阅和额度改：没有的执行者可以删，路由里换成你有的。
+# 模型名写到具体版本，不写“默认”“latest”，这样账本里的结果才能对上是哪个模型。
+
+providers:                           # 按量付费的 OpenAI 兼容接口。密钥放环境变量或 ~/.config/tongchou/keys.env
+  bailian:
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    key: DASHSCOPE_API_KEY
+  deepseek:
+    base_url: https://api.deepseek.com/v1
+    key: DEEPSEEK_API_KEY
+
+# 执行者：名字 → 怎么调用、用哪个模型。family 是“哪一家”，独立复核会挑和作者不同家的。
+workers:
+  codex:
+    kind: codex                      # codex exec -p <profile>
+    family: openai
+    profile: operator                # 读 ~/.codex/operator.config.toml，模型和权限都写在那里，示例见 codex-operator.example.toml。删掉这行就用 ~/.codex/config.toml
+    model: gpt-6.2-sol/high          # 只用于记账；真正的模型以 profile 为准
+    good_at: 写代码、改代码、跑命令、联网调研（--search）
+    status: verified
+
+  # 可写的 CLI 在项目目录或指定的 worktree 里执行。可配 timeout（秒），默认 10800。
+  claude-headless:
+    kind: cli
+    family: anthropic
+    model: claude-sonnet-5-5
+    cmd: [claude, -p, --model, claude-sonnet-5-5, --dangerously-skip-permissions, --output-format, stream-json, --verbose]
+    prompt_via: stdin
+    good_at: 写代码第三顺位、中文文案、跑测试、独立复核
+    status: approved
+  claude-opus:                       # 只在点名时用：最强，也最贵
+    kind: cli
+    family: anthropic
+    model: claude-opus-5-5
+    cmd: [claude, -p, --model, claude-opus-5-5, --dangerously-skip-permissions, --output-format, stream-json, --verbose]
+    prompt_via: stdin
+    good_at: 最难的代码和推理
+    status: approved
+  claude-haiku:
+    kind: cli
+    family: anthropic
+    model: claude-haiku-5-5
+    cmd: [claude, -p, --model, claude-haiku-5-5, --dangerously-skip-permissions, --output-format, stream-json, --verbose]
+    prompt_via: stdin
+    good_at: 便宜的小活
+    status: approved
+
+  # Gemini 走 agy（Antigravity CLI）。权限和 Codex 一样全开，删除照样进回收站；
+  # 只读路由（look / read-long / research / review）靠任务书前自动加的一句约束，跑完看审计。
+  gemini:
+    kind: cli
+    family: google
+    model: gemini-4-neon-high
+    cmd: [~/.local/bin/agy, --dangerously-skip-permissions, --settings, '{"enableTerminalSandbox":false}', --model, gemini-4-neon-high, --output-format, stream-json, -p]
+    prompt_via: arg
+    good_at: 看截图、设计稿、视频，通读大量材料，联网调研（自带 search_web），给第二意见
+    status: approved
+  gemini-agent:
+    kind: cli
+    family: google
+    model: gemini-4-neon-high
+    cmd: [~/.local/bin/agy, --dangerously-skip-permissions, --settings, '{"enableTerminalSandbox":false}', --model, gemini-4-neon-high, --output-format, stream-json, -p]
+    prompt_via: arg
+    good_at: 能写文件的 Gemini：写代码第二顺位、整合报告、改文档
+    status: approved
+  gemini-neon:                       # 只当“眼睛”看视频：--cd 指到放视频的目录
+    kind: cli
+    family: google
+    model: gemini-4-neon-high
+    cmd: [~/.local/bin/agy, --dangerously-skip-permissions, --settings, '{"enableTerminalSandbox":false}', --model, gemini-4-neon-high, --output-format, stream-json, -p]
+    prompt_via: arg
+    timeout: 600
+    good_at: 直接读 mp4 看视频（每秒采 1 帧，看抖动要先放慢）；任务书里写“用 view_file 打开 MP4，别调终端”
+    status: verified
+  gemini-carbon:                     # 只在点名时用：最强，也最慢、最费额度
+    kind: cli
+    family: google
+    model: gemini-4-carbon-high
+    cmd: [~/.local/bin/agy, --dangerously-skip-permissions, --settings, '{"enableTerminalSandbox":false}', --model, gemini-4-carbon-high, --output-format, stream-json, -p]
+    prompt_via: arg
+    good_at: 硬骨头推理、复杂排障
+    status: approved
+  gemini-hydrogen:
+    kind: cli
+    family: google
+    model: gemini-4-hydrogen-medium
+    cmd: [~/.local/bin/agy, --dangerously-skip-permissions, --settings, '{"enableTerminalSandbox":false}', --model, gemini-4-hydrogen-medium, --output-format, stream-json, -p]
+    prompt_via: arg
+    good_at: 最快最省：批量小活（抽取、分类、格式转换、批量初筛截图）
+    status: approved
+
+  # 按量付费的文本模型：只能回文字，不能改文件、跑命令。点名时才用。
+  qwen-max:
+    kind: chat
+    family: alibaba
+    provider: bailian
+    model: qwen3.7-max-2026-06-08
+    good_at: 中文长文、较难的文本任务
+    status: pending
+  qwen-plus:
+    kind: chat
+    family: alibaba
+    provider: bailian
+    model: qwen3.7-plus-2026-05-26
+    good_at: 中文初稿、改写、整理
+    status: pending
+  qwen-flash:
+    kind: chat
+    family: alibaba
+    provider: bailian
+    model: qwen3.7-flash-2026-07-15
+    good_at: 便宜的批量小活：分类、抽取、格式转换
+    status: pending
+  deepseek-pro:
+    kind: chat
+    family: deepseek
+    provider: deepseek
+    model: deepseek-v4-pro
+    good_at: 推理、读日志、当“另一个模型”做第二意见
+    status: pending
+  deepseek-flash:
+    kind: chat
+    family: deepseek
+    provider: deepseek
+    model: deepseek-v4-flash
+    good_at: 便宜的文本小活
+    status: pending
+
+# 操作 → 执行者。统筹派活时用操作名（dispatch.py <操作>），不直接挑模型。没列出的操作走 default。
+# fallback：执行者报额度用完或限流时，按顺序换下一个重跑同一份任务书。
+routes:
+  default:
+    worker: codex
+    fallback: [gemini-agent, claude-headless]
+  code:                              # 写代码、改代码、重构、修 bug、补测试。和主控共用额度的 Claude 放最后
+    worker: codex
+    fallback: [gemini-agent, claude-headless]
+  review:                            # 独立复核：全新进程、默认怀疑；自动挑和作者不同家的
+    workers: [claude-headless, codex, gemini-agent]
+    prefix: clean-qa.md              # 相对路径按 skill 目录算
+  research:                          # 联网调研、查资料
+    worker: gemini
+    fallback: [codex]                # 兜底到 Codex 时自动带 --search
+    search: true
+    effort: medium                   # 只对 Codex 有效
+  write:                             # 对外中文文案：方案、口播稿、售前材料、改写润色
+    worker: claude-headless
+    fallback: [gemini-agent]
+  digest:                            # 把大量材料整合成报告、纪要、复盘（会写文件）
+    worker: gemini-agent
+    fallback: [claude-headless]
+  bulk:                              # 批量小活：抽取、分类、格式转换、批量初筛
+    worker: gemini-hydrogen
+    fallback: [gemini-agent]
+  look:                              # 看截图、设计稿和视频，只读
+    worker: gemini
+    fallback: [codex]
+  read-long: gemini                  # 通读长材料再汇总，只读
+  blind-deliverable: gemini-neon     # 看视频判“能不能交”
+  # 想把某类活固定给别的模型，照上面的格式加一条，例如：
+  # draft-zh: qwen-plus              # 中文初稿
+  # extract: qwen-flash              # 从文本里抽字段、分类
+
+# 执行者池：dispatch.py use [池名] 切换（存 ~/.config/tongchou/pool，TONGCHOU_POOL 临时覆盖）。
+# 池只覆盖它写到的路由。平时用 codex 池（就是上面的 routes）；额度用完会自动兜底，
+# 只有确定 Codex 好几天都没额度时才 use claude，省掉每次先撞一下 Codex。
+pools:
+  codex: {}
+  claude:
+    default:
+      worker: claude-headless
+      fallback: [codex, gemini-agent]
+    code:
+      worker: claude-headless
+      fallback: [codex, gemini-agent]
+
+# 点名用的简称：用户说“这个任务执行层用 X”时，X 按这里换成执行者。
+# 不要用 agy 的 --agent 参数：会按默认 Agent 的 4 倍扣 Gemini 额度。
+aliases:
+  codex: codex
+  sol: codex
+  gemini: gemini-agent
+  neon: gemini-agent
+  carbon: gemini-carbon
+  hydrogen: gemini-hydrogen
+  sonnet: claude-headless
+  claude: claude-headless
+  opus: claude-opus
+  haiku: claude-haiku
+  qwen: qwen-max
+  deepseek: deepseek-pro

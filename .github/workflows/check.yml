@@ -1,0 +1,26 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 个人信息和密钥
+        run: python3 scripts/check-private.py
+      - name: 装依赖
+        run: python3 -m pip install pyyaml requests pytest
+      - name: tongchou 测试
+        working-directory: tongchou
+        run: python3 -m pytest -q -p no:cacheprovider tests

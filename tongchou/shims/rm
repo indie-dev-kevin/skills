@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""tongchou rm 包装：默认把删除目标移入 $TONGCHOU_TRASH 并保留原绝对路径结构。
+
+未设置 TONGCHOU_TRASH 时直接调用真 rm。
+系统临时目录（/tmp、/private/tmp、/var/folders、$TMPDIR）及 TONGCHOU_TRASH 内的目标直接真删。
+"""
+from __future__ import annotations
+
+import errno
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def find_real_rm() -> str:
+    self_dir = Path(__file__).resolve().parent
+    skip = {self_dir}
+    shim_env = os.environ.get("TONGCHOU_SHIM_DIR")
+    if shim_env:
+        try:
+            skip.add(Path(shim_env).expanduser().resolve())
+        except OSError:
+            pass
+    for part in os.environ.get("PATH", "").split(os.pathsep):
+        if not part:
+            continue
+        try:
+            resolved_dir = Path(part).expanduser().resolve()
+        except OSError:
+            continue
+        if resolved_dir in skip:
+            continue
+        candidate = Path(part) / "rm"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return "/bin/rm"
+
+
+def normalize_no_deref(raw: str) -> Path:
+    """规范化绝对路径，不解引用最后一级符号链接。"""
+    abs_str = os.path.abspath(os.path.expanduser(raw))
+    return Path(abs_str)
+
+
+def resolve_parent_keep_leaf(path: Path) -> Path:
+    """解析父目录符号链接（如 macOS /tmp -> /private/tmp），保留末级本身不解引用。"""
+    if path.parent == path:
+        return path.resolve()
+    try:
+        return path.parent.resolve() / path.name
+    except OSError:
+        return path
+
+
+def is_within(path: Path, root: Path) -> bool:
+    try:
+        return path.is_relative_to(root)
+    except ValueError:
+        return False
+
+
+def compute_roots(trash_dir: Path) -> tuple[Path, set[Path], set[Path]]:
+    trash_resolved = resolve_parent_keep_leaf(trash_dir)
+    if trash_dir.exists():
+        try:
+            trash_resolved = trash_dir.resolve()
+        except OSError:
+            pass
+
+    temp_roots: set[Path] = set()
+    raw_temps = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"]
+    env_tmp = os.environ.get("TMPDIR", "").strip()
+    if env_tmp:
+        raw_temps.append(env_tmp)
+    for raw in raw_temps:
+        p = normalize_no_deref(raw)
+        temp_roots.add(p)
+        try:
+            temp_roots.add(p.resolve())
+        except OSError:
+            pass
+
+    protected_roots: set[Path] = set()
+    workdir_env = os.environ.get("TONGCHOU_WORKDIR", "").strip()
+    if workdir_env:
+        for item in workdir_env.split(os.pathsep):
+            if not item:
+                continue
+            p = normalize_no_deref(item)
+            for cand in (p, resolve_parent_keep_leaf(p)):
+                if cand != Path("/") and cand not in temp_roots:
+                    protected_roots.add(cand)
+    else:
+        ws_parent = None
+        for ancestor in (trash_dir, *trash_dir.parents):
+            if ancestor.name == ".tongchou" and ancestor.parent != ancestor:
+                ws_parent = ancestor.parent
+                break
+        base = ws_parent if ws_parent is not None else trash_dir.parent
+        for cand in (base, resolve_parent_keep_leaf(base)):
+            if cand != Path("/") and cand not in temp_roots:
+                protected_roots.add(cand)
+
+    return trash_resolved, temp_roots, protected_roots
+
+
+def should_direct_delete(target_abs: Path, trash_abs: Path, trash_resolved: Path,
+                         temp_roots: set[Path], protected_roots: set[Path]) -> bool:
+    target_real_parent = resolve_parent_keep_leaf(target_abs)
+    for t in (target_abs, target_real_parent):
+        if is_within(t, trash_abs) or is_within(t, trash_resolved):
+            return True
+
+    best_temp = 0
+    for r in temp_roots:
+        for t in (target_abs, target_real_parent):
+            if is_within(t, r):
+                best_temp = max(best_temp, len(r.parts))
+    if best_temp == 0:
+        return False
+
+    best_prot = 0
+    for r in protected_roots:
+        for t in (target_abs, target_real_parent):
+            if is_within(t, r):
+                best_prot = max(best_prot, len(r.parts))
+    return best_temp >= best_prot
+
+
+def unique_trash_dest(trash_abs: Path, target_abs: Path) -> Path:
+    rel = str(target_abs).lstrip("/")
+    dest = trash_abs / rel
+    if not os.path.lexists(dest):
+        return dest
+    idx = 1
+    while True:
+        candidate = dest.with_name(f"{dest.name}.{idx}")
+        if not os.path.lexists(candidate):
+            return candidate
+        idx += 1
+
+
+def move_to_trash(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(src, dst)
+        return
+    except OSError as err:
+        if err.errno != errno.EXDEV:
+            raise
+    if src.is_symlink():
+        os.symlink(os.readlink(src), dst)
+        os.unlink(src)
+    elif src.is_dir():
+        shutil.copytree(src, dst, symlinks=True)
+        shutil.rmtree(src)
+    else:
+        shutil.copy2(src, dst, follow_symlinks=False)
+        os.unlink(src)
+
+
+def parse_rm_args(argv: list[str]) -> tuple[dict, list[str]]:
+    opts = {
+        "recursive": False,
+        "force": False,
+        "interactive": False,
+        "verbose": False,
+        "dir": False,
+    }
+    operands: list[str] = []
+    after_dd = False
+    long_map = {
+        "--recursive": "recursive",
+        "--force": "force",
+        "--verbose": "verbose",
+        "--dir": "dir",
+        "--interactive": "interactive",
+    }
+    for arg in argv:
+        if after_dd:
+            operands.append(arg)
+            continue
+        if arg == "--":
+            after_dd = True
+            continue
+        if arg.startswith("--") and len(arg) > 2:
+            key = long_map.get(arg)
+            if key is None:
+                print(f"rm: unrecognized option '{arg}'", file=sys.stderr)
+                raise SystemExit(1)
+            opts[key] = True
+            if key == "force":
+                opts["interactive"] = False
+            elif key == "interactive":
+                opts["force"] = False
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            for ch in arg[1:]:
+                if ch in ("r", "R"):
+                    opts["recursive"] = True
+                elif ch == "f":
+                    opts["force"] = True
+                    opts["interactive"] = False
+                elif ch in ("i", "I"):
+                    opts["interactive"] = True
+                    opts["force"] = False
+                elif ch == "v":
+                    opts["verbose"] = True
+                elif ch == "d":
+                    opts["dir"] = True
+                elif ch in ("P", "W", "x"):
+                    pass
+                else:
+                    print(f"rm: illegal option -- {ch}", file=sys.stderr)
+                    raise SystemExit(1)
+            continue
+        operands.append(arg)
+    return opts, operands
+
+
+def reconstruct_flags(opts: dict) -> list[str]:
+    flags: list[str] = []
+    if opts["recursive"]:
+        flags.append("-r")
+    if opts["force"]:
+        flags.append("-f")
+    elif opts["interactive"]:
+        flags.append("-i")
+    if opts["verbose"]:
+        flags.append("-v")
+    if opts["dir"]:
+        flags.append("-d")
+    return flags
+
+
+def main() -> int:
+    real_rm = find_real_rm()
+    trash_env = os.environ.get("TONGCHOU_TRASH", "").strip()
+    if not trash_env:
+        os.execv(real_rm, [real_rm, *sys.argv[1:]])
+
+    opts, operands = parse_rm_args(sys.argv[1:])
+    if not operands:
+        if opts["force"]:
+            return 0
+        print("usage: rm [-f | -i] [-dPRrvWx] file ...", file=sys.stderr)
+        return 64
+
+    trash_abs = normalize_no_deref(trash_env)
+    trash_resolved, temp_roots, protected_roots = compute_roots(trash_abs)
+
+    exit_code = 0
+    for raw in operands:
+        base_check = raw.rstrip("/") if raw != "/" else "/"
+        leaf = os.path.basename(base_check)
+        if base_check == "/" or leaf in (".", ".."):
+            print(f"rm: {raw}: may not be removed", file=sys.stderr)
+            exit_code = 1
+            continue
+
+        target_abs = normalize_no_deref(raw)
+        if not os.path.lexists(target_abs):
+            if not opts["force"]:
+                print(f"rm: {raw}: No such file or directory", file=sys.stderr)
+                exit_code = 1
+            continue
+
+        is_real_dir = os.path.isdir(target_abs) and not os.path.islink(target_abs)
+        if is_real_dir and not opts["recursive"] and not opts["dir"]:
+            print(f"rm: {raw}: is a directory", file=sys.stderr)
+            exit_code = 1
+            continue
+        if is_real_dir and opts["dir"] and not opts["recursive"]:
+            try:
+                non_empty = bool(os.listdir(target_abs))
+            except OSError as err:
+                print(f"rm: {raw}: {err.strerror}", file=sys.stderr)
+                exit_code = 1
+                continue
+            if non_empty:
+                print(f"rm: {raw}: Directory not empty", file=sys.stderr)
+                exit_code = 1
+                continue
+
+        if should_direct_delete(target_abs, trash_abs, trash_resolved, temp_roots, protected_roots):
+            proc = subprocess.run([real_rm, *reconstruct_flags(opts), "--", raw])
+            if proc.returncode != 0:
+                exit_code = proc.returncode
+            continue
+
+        if opts["interactive"]:
+            print(f"remove {raw}? ", end="", file=sys.stderr, flush=True)
+            reply = sys.stdin.readline().strip()
+            if not reply.lower().startswith("y"):
+                continue
+
+        try:
+            dest = unique_trash_dest(trash_abs, target_abs)
+            move_to_trash(target_abs, dest)
+            if opts["verbose"]:
+                print(raw)
+        except OSError as err:
+            print(f"rm: {raw}: {err.strerror or err}", file=sys.stderr)
+            exit_code = 1
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

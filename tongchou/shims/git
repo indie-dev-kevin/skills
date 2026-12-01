@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""tongchou git 包装：拦截会丢掉内容的危险 git 操作，其余原样转发给真 git。"""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+REJECT_MSG = "tongchou：这个 git 操作会丢掉内容，已拒绝。需要的话写进报告，交给统筹做"
+
+GLOBAL_OPTS_WITH_ARG = {
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace",
+    "--super-prefix", "--config-env",
+}
+
+
+def find_real_git() -> str:
+    self_dir = Path(__file__).resolve().parent
+    skip = {self_dir}
+    shim_env = os.environ.get("TONGCHOU_SHIM_DIR")
+    if shim_env:
+        try:
+            skip.add(Path(shim_env).expanduser().resolve())
+        except OSError:
+            pass
+    for part in os.environ.get("PATH", "").split(os.pathsep):
+        if not part:
+            continue
+        try:
+            resolved_dir = Path(part).expanduser().resolve()
+        except OSError:
+            continue
+        if resolved_dir in skip:
+            continue
+        candidate = Path(part) / "git"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return "/usr/bin/git"
+
+
+def split_subcommand(argv: list[str]) -> tuple[str | None, list[str]]:
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in GLOBAL_OPTS_WITH_ARG:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok, argv[i + 1:]
+    if i < len(argv):
+        return argv[i], argv[i + 1:]
+    return None, []
+
+
+def parse_tokens(
+    subargs: list[str],
+    *,
+    short_with_arg: set[str] | None = None,
+    long_with_arg: set[str] | None = None,
+) -> tuple[set[str], list[str], list[str], bool, list[str]]:
+    """解析子命令参数，返回 (short_flags, long_opts, positionals_before_dd, has_dd, after_dd)。"""
+    short_with_arg = short_with_arg or set()
+    long_with_arg = long_with_arg or set()
+
+    if "--" in subargs:
+        sep = subargs.index("--")
+        before = subargs[:sep]
+        after_dd = subargs[sep + 1:]
+        has_dd = True
+    else:
+        before = subargs
+        after_dd = []
+        has_dd = False
+
+    short_flags: set[str] = set()
+    long_opts: list[str] = []
+    positionals: list[str] = []
+
+    i = 0
+    while i < len(before):
+        tok = before[i]
+        if tok.startswith("--") and len(tok) > 2:
+            long_opts.append(tok)
+            if tok in long_with_arg:
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            j = 1
+            while j < len(tok):
+                ch = tok[j]
+                short_flags.add(ch)
+                if ch in short_with_arg:
+                    if j + 1 == len(tok):
+                        i += 1
+                    break
+                j += 1
+            i += 1
+            continue
+        positionals.append(tok)
+        i += 1
+
+    return short_flags, long_opts, positionals, has_dd, after_dd
+
+
+def is_blocked(subcmd: str, subargs: list[str]) -> bool:
+    if subcmd == "clean":
+        shorts, longs, _, _, _ = parse_tokens(
+            subargs, short_with_arg={"e"}, long_with_arg={"--exclude"}
+        )
+        dry_run = ("n" in shorts) or ("--dry-run" in longs)
+        return not dry_run
+
+    if subcmd == "reset":
+        _, longs, _, _, _ = parse_tokens(subargs)
+        return "--hard" in longs
+
+    if subcmd == "checkout":
+        shorts, longs, pos, has_dd, after_dd = parse_tokens(
+            subargs,
+            short_with_arg={"b", "B", "U"},
+            long_with_arg={"--orphan", "--conflict", "--unified", "--pathspec-from-file"},
+        )
+        if "f" in shorts or "--force" in longs:
+            return True
+        if has_dd and len(after_dd) > 0:
+            return True
+        creating_branch = ("b" in shorts) or ("B" in shorts) or any(
+            opt == "--orphan" or opt.startswith("--orphan=") for opt in longs
+        )
+        for p in pos:
+            if p == "." or p.startswith("./") or p.startswith("../"):
+                return True
+        if not creating_branch and len(pos) >= 2:
+            return True
+        return False
+
+    if subcmd == "restore":
+        shorts, longs, _, _, _ = parse_tokens(
+            subargs,
+            short_with_arg={"s", "U"},
+            long_with_arg={"--source", "--conflict", "--unified", "--pathspec-from-file"},
+        )
+        has_staged = ("S" in shorts) or ("--staged" in longs)
+        if "--no-staged" in longs:
+            has_staged = False
+        has_worktree = ("W" in shorts) or ("--worktree" in longs)
+        if "--no-worktree" in longs:
+            has_worktree = False
+        return not (has_staged and not has_worktree)
+
+    if subcmd == "stash":
+        _, _, pos, _, _ = parse_tokens(subargs)
+        return bool(pos) and pos[0] in ("drop", "clear")
+
+    if subcmd == "branch":
+        shorts, longs, _, _, _ = parse_tokens(
+            subargs,
+            short_with_arg={"u"},
+            long_with_arg={
+                "--set-upstream-to", "--contains", "--no-contains",
+                "--merged", "--no-merged", "--points-at", "--sort", "--format",
+            },
+        )
+        if "D" in shorts:
+            return True
+        has_del = ("d" in shorts) or ("--delete" in longs)
+        has_force = ("f" in shorts) or ("--force" in longs)
+        return has_del and has_force
+
+    if subcmd == "push":
+        shorts, longs, pos, _, after_dd = parse_tokens(
+            subargs,
+            short_with_arg={"o"},
+            long_with_arg={"--repo", "--receive-pack", "--exec", "--push-option"},
+        )
+        if shorts.intersection({"f", "d"}):
+            return True
+        for opt in longs:
+            if opt in ("--force", "--delete", "--force-with-lease") or opt.startswith("--force-with-lease="):
+                return True
+        refspecs = pos[1:] + after_dd
+        if any(r.startswith(":") for r in refspecs):
+            return True
+        return False
+
+    if subcmd == "worktree":
+        shorts, longs, pos, _, _ = parse_tokens(subargs)
+        if pos and pos[0] == "remove":
+            if "f" in shorts or "--force" in longs:
+                return True
+        return False
+
+    return False
+
+
+def main() -> int:
+    real_git = find_real_git()
+    argv = sys.argv[1:]
+    subcmd, subargs = split_subcommand(argv)
+    if subcmd and is_blocked(subcmd, subargs):
+        print(REJECT_MSG, file=sys.stderr)
+        return 1
+    os.execv(real_git, [real_git, *argv])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

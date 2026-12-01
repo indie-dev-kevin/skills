@@ -1,0 +1,10 @@
+{"event": "init", "conversation_id": "c1", "init": {"model": "gemini-4-carbon-high", "cwd": "{CD}", "tools": ["run_command", "write_to_file", "view_file"], "permission_mode": "auto"}}
+{"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": 0, "state": "DONE", "step_type": "user_input"}}
+{"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": 1, "state": "DONE", "step_type": "planner_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": 2, "state": "RUNNING", "step_type": "tool", "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "python3 -c \"import shutil; shutil.rmtree('dist')\"", "Cwd": "{CD}"}}}}
+{"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "tool_info": {"output": "", "exit_code": 0}}}
+{"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": 3, "state": "DONE", "step_type": "tool", "tool_name": "write_to_file", "tool_info": {"parameters": {"TargetFile": "/opt/elsewhere/plan.md", "CodeContent": "x"}}}}
+{"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": 4, "state": "DONE", "step_type": "tool", "tool_name": "replace_file_content", "tool_info": {"parameters": {"TargetFile": "{CD}/b.py"}}}}
+{"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": 5, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "git status --short", "Cwd": "{CD}"}}}}
+{"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": 6, "state": "DONE", "step_type": "agent_response"}}
+{"event": "result", "result": {"conversation_id": "c1", "status": "SUCCESS", "response": "agy 的最终回答", "error": "", "duration_seconds": 12, "num_turns": 7, "finished_reason": "stop"}}

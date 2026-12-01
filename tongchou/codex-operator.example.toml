@@ -1,0 +1,11 @@
+# Codex 执行者的 profile 示例。复制到 ~/.codex/operator.config.toml 再按需改。
+# dispatch.py 调用 `codex exec -p operator ...`，模型和权限只在这里定，命令行不另加 -m / -s / --full-auto。
+#
+# 下面是“全权限、不弹确认”的写法：执行者能改任何文件、跑任何命令。
+# 统筹靠派活前留底、rm 进回收站、拒绝会丢内容的 git 操作、派活后审计来兜底（见 SKILL.md「删除可恢复」）。
+# 不放心就把 sandbox_mode 改成 "workspace-write"。
+
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
