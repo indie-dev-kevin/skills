@@ -24,3 +24,11 @@ jobs:
       - name: tongchou 测试
         working-directory: tongchou
         run: python3 -m pytest -q -p no:cacheprovider tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: sheji 脚本语法
+        run: |
+          node --check sheji/scripts/shoot.mjs
+          node --check sheji/scripts/chrome.mjs
+          node sheji/scripts/shoot.mjs --help > /dev/null
