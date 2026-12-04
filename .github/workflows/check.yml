@@ -11,19 +11,31 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: 个人信息和密钥
+      - name: 个人信息和密钥（当前文件）
         run: python3 scripts/check-private.py
+      - name: 密钥（全部提交历史，gitleaks）
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.18.4/gitleaks_8.18.4_linux_x64.tar.gz | tar xz gitleaks
+          ./gitleaks detect --source . --redact -v
       - name: 装依赖
-        run: python3 -m pip install pyyaml requests pytest
+        run: python3 -m pip install pyyaml requests pytest openpyxl
       - name: tongchou 测试
         working-directory: tongchou
         run: python3 -m pytest -q -p no:cacheprovider tests
+      - name: xuqiu 测试
+        run: python3 -m pytest -q -p no:cacheprovider xuqiu/tests
+      - name: zhixing 测试
+        run: python3 -m pytest -q -p no:cacheprovider zhixing/versions/2026-09-22/scripts/test_workflow.py zhixing/versions/2026-09-22/scripts/test_parallel.py
+      - name: yanshou 测试
+        run: python3 -m pytest -q -p no:cacheprovider yanshou/scripts/test_yanshou.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

@@ -1,0 +1,20 @@
+# 决策账 —— 项目全部口径的唯一机器权威（从售前到验收都记这里）
+# 读写一律用 ~/.claude/skills/xuqiu/scripts/decisions.py，别手改结构。
+# 规则：decided_by / decided_at / decision 只准人填（meta.deciders）；AI 只能 add-clarify（question + fallback）。
+#       新口径覆盖旧口径走 supersede，不改旧条；同一 topic 同时只能一条生效。
+# 视图：decisions.py current → decisions-current.md（AI 开工先读它）
+meta:
+  schema: decisions-v1
+  deciders: [用户, 甲方]
+decisions:
+- id: D-0001
+  topic: 会员储值不足时的扣费
+  keywords: [储值不足, 月租扣费]
+  domain: MEM
+  status: decided
+  question: 储值不足 88 元时怎么处理？
+  decision: 不再扣费，会员转为散客，剩余储值仍可消费
+  decided_by: 甲方
+  decided_at: '2026-11-20'
+  source: _input/微信聊天-1120.txt 第 14 行
+  affects: [REQ-MEM-002, FIELD:t_member.status]

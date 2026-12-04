@@ -1,0 +1,30 @@
+# 公开哪些 Skill，每个 Skill 里哪些文件不公开（相对 Skill 目录的 glob）。
+# 源目录、改写规则、含私词的排除规则写在本机 .sync.local.yaml，不进仓库。见 scripts/sync.py。
+# 统一不公开：旧版存档、真实项目实例、改动记录里的项目细节、备份。
+# manual：公开版是人工提炼的（源头是带日期和原话的个人记录），同步时不自动合并，只给 diff。
+skills:
+  tongchou:
+    exclude:
+      - tests/test_docs.py        # 依赖本机配置仓库里的检查脚本
+  sheji:
+    exclude:
+      - references/skill-before-*
+    manual:
+      - taste.md
+      - CHANGELOG.md
+  xuqiu:
+    exclude:
+      - references/skill-before-*
+      - reference/*-example.md
+      - design/**                 # 这个 Skill 自己的设计过程记录
+  zhixing:
+    exclude:
+      - CHANGELOG.md
+      - backups/**
+      - reference/**
+      - versions/*/reference/**
+      - versions/*/release-manifest.json
+  yanshou:
+    exclude:
+      - CHANGELOG.md
+      - reference/**

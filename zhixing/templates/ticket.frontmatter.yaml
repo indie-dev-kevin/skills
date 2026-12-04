@@ -1,0 +1,24 @@
+# ⛔ 本文件不再是模板 —— 2026-09-13 起改为**指针**，不要再往里抄正文。
+#
+# 为什么删掉正文：这里原本是一份手工镜像，头上还写着「唯一真相源在 ①xuqiu/…，勿在此改」。
+# 「勿在此改」+ 手工镜像 = 必然腐烂。2026-09-13 体检测到的实况：
+#   · xuqiu 版 2026-08-24 新增了 `adr_refs` 与 `counterfeit` 两个字段，这里停在 07-28，两个都没有；
+#   · 这里还留着「弱断言直接 error 阻塞」的旧说法，与 dag_lint 现状相反
+#     （C5 只对「run 为空」「自造数据自证」报 error，其余一律 warning）。
+# 一份过时的副本比没有副本更危险——它会以「本地权威」的姿态把人带偏。
+#
+# ── 唯一真相源 ──────────────────────────────────────────────────────────
+#   ①xuqiu 的 ticket 接缝模板：
+#     ~/.claude/skills/xuqiu/templates/ticket.frontmatter.yaml
+#   字段的机器校验：~/.claude/skills/zhixing/scripts/dag_lint.py 的 C1 / C7（必填集 = REQUIRED_FIELDS）
+#   断言强制形态：~/.claude/skills/xuqiu/templates/accept-assertion-forms.md
+#
+# ── 消费方（②zhixing）只需要知道三件事 ──────────────────────────────────
+#   1. ticket 正文文件**固定命名 prompt.md**：<ws>/tickets/<id>/prompt.md。
+#      第 1 行必须是 `---`，否则所有 lint 报「缺 front-matter」。
+#   2. 调度器**只读 front-matter，不读正文**。必填字段 = dag_lint 的 REQUIRED_FIELDS：
+#        track / phase / req_refs / depends_on / touches / blueprint_refs / accept
+#   3. 要看填满的真实样例：
+#        · 直接读任一交付项目的 <ws>/tickets/<某 id>/prompt.md
+#
+# 要改字段定义 → 去 ①xuqiu 改 `templates/ticket.frontmatter.yaml`，不要在这里改。

@@ -68,7 +68,7 @@ python3 ~/.claude/skills/tongchou/scripts/dispatch.py use codex    # 切回默�
    Codex 一跑可能十几分钟，Bash 用 `run_in_background: true`，跑完会通知你。
    - **大任务先交方案**：计划里标了“先交方案”的任务（改动多、风险高、你自己也没想清楚的），先 `dispatch.py <操作> --plan-only --prompt … --task T1-plan`，执行者只读代码、交实施方案、不改文件；你看过方案、必要时改任务书，再正常派第二段。
    - **能并行的一次派出去**：互不依赖、不改同一份产物的任务写进一个清单，`dispatch.py batch <清单.yaml>` 一起跑（每项写 target、prompt、task，可选 cd、of、readonly）。两个要改文件的任务指向同一目录（或互为上下级）时脚本会拒绝，改成串行或各开一个 worktree。`look` / `read-long` / `research` / `review` 默认算只读（`write` 会写文件，不算），可以和别的并行。
-   - **默认自动额度兜底**：执行者报额度用完或限流，脚本按路由表的 `fallback` 换下一个重跑同一份任务书，终端会打印“… 额度/限流 → 换 …”。点名期间见「点名换执行者」。其他失败交给你判断。换过人的任务要复核 diff，前一个执行者可能已经改了一半。汇报时告诉用户换了谁。
+   - **默认自动额度兜底**：执行者报额度用完或限流，脚本按路由表的 `fallback` 换下一个重跑同一份任务书，终端会打印“… 额度/限流 → 换 …”。点名期间见「点名换执行者」。每个执行者遇到网络错误时自动重试一次，其他失败交给你判断。换过人的任务要复核 diff，前一个执行者可能已经改了一半。汇报时告诉用户换了谁。
 5. **复核**：执行者的报告只当线索，不当结论。
    - **先看审计**：每次派活结束，dispatch 打印“审计：删除 N 条，项目外 M 条 → <文件>”。N 或 M 不是 0，先打开那份 `.audit.md` 看清是什么、要不要 `restore`，再看别的。
    - 进度文件 `.tongchou/runs/<任务>.progress.md` 是执行者每做完一步写的一行，报告看不懂时对照它。
@@ -76,9 +76,9 @@ python3 ~/.claude/skills/tongchou/scripts/dispatch.py use codex    # 切回默�
    - **自己跑**任务书里的验收命令，以及项目已有的测试和 lint。
    - 改动大或风险高时派独立复核，**谁写的就换另一家查**：`dispatch.py review --of <任务号> --prompt <复核任务书>`，脚本从账本找作者，自动挑不同家的复核者，并在任务书前加上 `clean-qa.md` 的验收方法。在 Claude Code 里也可以把 `clean-qa.md` 复制到 `~/.claude/agents/`，当子 agent 用来查别家写的代码。
    - **页面、设计稿、视频类产出**，复核必须带一次 `look`：把截图或视频路径写进任务书，让 Gemini 只看画面说问题。你自己看图只当补充。
-   - 每个任务验收完记一笔：`dispatch.py verdict <任务号> pass|rework|reject --note "一句原因"`。
+   - 每个任务验收完记一笔：`dispatch.py verdict <任务号> pass|rework|reject --note "一句原因"`。同任务号再次派写文件的活时，上一笔待验收派活会自动记 rework。`dispatch.py pending` 会把 zhixing 已 done 的票记成 pass（escalated 记 reject，failed 记 rework），前提是票的更新时间晚于待验收派活的开始时间。其余结论要自己记。
 6. **打回**：写清哪个任务、什么问题、在哪（文件:行）、改完复查什么，然后写一份新任务书再派。同一个任务最多打回 3 轮，3 轮还不过就停下问用户。
-7. **记状态、汇报**：更新 `plan.md` 里的状态和 `state.md`。给用户的汇报要包括：做完了什么、你亲自验证了什么（命令和结果）、没过或没做的事。
+7. **记状态、汇报**：更新 `plan.md` 里的状态和 `state.md`。给用户的汇报要包括：做完了什么、你亲自验证了什么（命令和结果）、没过或没做的事。`dispatch.py pending` 不为空不算收尾。
 
 ## 统筹把控：目标、进度、结果
 
@@ -115,7 +115,7 @@ python3 ~/.claude/skills/tongchou/scripts/dispatch.py use codex    # 切回默�
 
 ### 看账本调分工
 
-每次派活和每笔 `verdict` 都记进 `.tongchou/ledger.jsonl`。`dispatch.py stats` 按操作 × 执行者列出次数、执行成功、兜底次数、pass / rework / reject、平均耗时。一轮做完看一眼：某个执行者在某类活上返工多，下一轮换人。有新模型发布时，派一次 `research` 查写代码、看图、长文、文案的最佳选择和价格，对照账本决定要不要调。
+每次派活和每笔 `verdict` 都记进 `.tongchou/ledger.jsonl`。`dispatch.py stats` 按操作 × 执行者列出次数、执行成功、兜底次数、pass / rework / reject、平均耗时，并在内存中合并符合时间条件的 zhixing 结论。失败原因列按尝试统计，可区分额度、超时、网络、环境和执行者错误。总 token 列分别汇总已记录的输入和输出用量，缺数据用 `-` 表示。一轮做完看一眼：某个执行者在某类活上返工多，下一轮换人。每月或有新模型发布时，派一次 `research` 查写代码、看图、长文、文案的最佳选择和价格，对照账本决定要不要调。
 
 ## 删除可恢复
 

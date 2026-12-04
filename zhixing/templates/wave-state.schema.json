@@ -1,0 +1,233 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "wave-state.schema.json",
+  "title": "zhixing 调度器状态文件 state.json",
+
+  "_doc": [
+    "接缝文件 · ②zhixing 调度器的唯一持久态。落盘位置 doc/waves/state.json（占位符，按项目实际路径）。",
+    "",
+    "★ 核心：任何会话可续接靠的就是这个文件，不靠内存、不靠会话历史。",
+    "  调度器是可重入 workflow + cron 唤醒的幂等短循环——不是常驻 daemon。每次唤醒：",
+    "    load(state.json) → 算就绪集 → 装波 spawn → 收敛跑 accept → 波末合流 → save(state.json) → 退出。",
+    "  会话被 compact / 断线 / token 爆 / cron 换一个新会话唤醒都无所谓：新会话 load 这份文件就知道",
+    "  跑到哪一波、哪些 ticket done / running / failed、四轨各占哪个分支端口——从上次断点无缝接着跑。",
+    "  所以：① 每步收敛后必须 save；② 除本文件外调度器不留任何隐藏态；③ 记忆/定时/通知/跟用户沟通全归 调度器，本文件只记『客观进度』不记『下一步该找谁』。",
+    "",
+    "与 _manifest.json 的分工：state.json = 权威全量真相（调度器读写）；_manifest.json = 派生的窄摘要（弱模型管家读，见 SKILL §0）。管家永远读 manifest，不解析本文件。",
+    "",
+    "僵尸检测：spawn 后 subagent 每完成一步刷新该 ticket 的 heartbeat（ISO8601 UTC）。cron 唤醒时，running 且 now - heartbeat > zombie_timeout 的 ticket 判僵尸 → 回收（status 回 pending 重新入波 / 或标 failed 转人，见 zombie_timeout 说明）。这就是 SKILL §5 P1-7『state.json 可续接 ≠ 有人来续接』的落地——无人日靠 cron + 心跳自愈，不靠人 poke。"
+  ],
+
+  "type": "object",
+  "required": ["mode", "wave_no", "tickets", "tracks", "heartbeat", "zombie_timeout"],
+  "additionalProperties": false,
+
+  "properties": {
+
+    "mode": {
+      "description": "调度档位。波间可切、波内不切。serial=1 ticket/波（新域首卡 / 蓝图刚解冻 / 收口尾巴）；four-track=域级四轨并行（默认，每域轨 1）；aggressive=按 DAG 5-6 并发（仅 D-FIX 小卡清扫）。降/升档由调度器按触发器自动建议（≥2 轨冲突 / 全量门连红 2 波 / _open-issues 未决 >10 → 降；连续 3 波零冲突零回归 → 升），落回本字段。",
+      "enum": ["serial", "four-track", "aggressive"]
+    },
+
+    "wave_no": {
+      "description": "当前（或最近合流完成的）波序号。首次初始化 = 0（还没合流过任何波）；合流一波 +1。续接会话据此知道下一份工件写 W<wave_no+1>。",
+      "type": "integer",
+      "minimum": 0
+    },
+
+    "tickets": {
+      "description": "全 ticket 状态映射：ticket-id → status。id 来自 ①产出的 doc/tickets/<id>/（front-matter 的 ticket 字段）。调度器每轮据此算就绪集（depends_on 全 done 才入波）。",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["status"],
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "description": "pending=未开工待就绪；running=已 spawn 在跑；done=accept 全过已合流；failed=accept 挂了自修 2 次仍败已挂 _open-issues 转人；stale=蓝图翻案后被 blueprint_refs 反查置失效、需重入队列（旧 accept 不再算数，防『建在错图上还绿』——SKILL §5 P0-3）。",
+            "enum": ["pending", "running", "done", "failed", "stale"]
+          },
+          "track": {
+            "description": "冗余记一份 ticket 所属轨（= front-matter 的 track），省得续接会话回去 parse front-matter。",
+            "type": "string"
+          },
+          "wave": {
+            "description": "该 ticket 入的波号（done/failed 时回填，用于 progress 表 wave 列与归因）。",
+            "type": "integer",
+            "minimum": 1
+          },
+          "attempts": {
+            "description": "自修重跑次数。收敛时 accept 挂 → 同 subagent 自修，attempts+1；达 2 仍败 → status=failed 转人（沿用『AI testing ❌ 自己 fix』规则）。",
+            "type": "integer",
+            "minimum": 0
+          },
+          "heartbeat": {
+            "description": "该 ticket 的最近活动时间（ISO8601 UTC，仅 running 时有意义）。subagent 每完成一步刷新。cron 唤醒时与顶层 zombie_timeout 比对判僵尸。",
+            "type": "string",
+            "format": "date-time"
+          },
+          "worktree": {
+            "description": "该 ticket 运行时所在轨 worktree 路径（spawn 时写，冗余自 tracks[track].worktree，省续接会话回查）。调度器 setStatus 会写此字段。",
+            "type": "string"
+          }
+        }
+      }
+    },
+
+    "tracks": {
+      "description": "轨运行时占用表：track → { 分支 / worktree / 端口 }。四轨并行时每轨一套隔离资源（SKILL §2 轨隔离四件套）。续接会话据此知道每轨 cwd 与端口，不用重新发放。W0 一次性建好。",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["branch", "worktree", "port"],
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "description": "轨分支名，从 integration 定期 rebase（不再是 feature/dayN 线性链）。占位符 track/<TRACK>。",
+            "type": "string"
+          },
+          "worktree": {
+            "description": "轨 worktree 物理路径（多仓库项目每仓库一个，可用数组或约定前缀）。subagent cwd 固定于此，物理碰不到别轨文件。",
+            "type": "string"
+          },
+          "port": {
+            "description": "该轨应用端口，按轨错开（8081/8082…，8080 永远留给用户）。",
+            "type": "integer"
+          },
+          "repo_local": {
+            "description": "该轨独立本地包仓库路径（如 -Dmaven.repo.local=wt/<TRACK>/.m2），防 A 轨 install 半成品被 B 轨加载。栈无此概念可省。",
+            "type": "string"
+          },
+          "current_ticket": {
+            "description": "该轨本波在跑的 ticket-id（four-track 下同轨波内最多 1 个）；空闲为 null。",
+            "type": ["string", "null"]
+          }
+        }
+      }
+    },
+
+    "heartbeat": {
+      "description": "★ 调度器本体心跳（区别于每 ticket 的 heartbeat）——最近一次 cron 唤醒/循环的时间戳（ISO8601 UTC）。管家据此判调度器本身是否还在被唤醒（若 now - heartbeat 远超 cron 间隔 → 调度器停摆，manifest 报 exception 叫用户手动重启）。",
+      "type": "string",
+      "format": "date-time"
+    },
+
+    "zombie_timeout": {
+      "description": "僵尸 ticket 超时秒数。running 且 now - ticket.heartbeat > 本值 → 判僵尸回收：首次回收 status 回 pending 重新入波（subagent 大概率是断线/compact 死掉了）；同一 ticket 二次成僵尸 → 标 failed 转人（大概率真卡住）。按最长单 ticket 预期 + 余量取值（示例 5400=1.5h）。",
+      "type": "integer",
+      "minimum": 60
+    },
+
+    "plan_mode": {
+      "description": "编排模式。dag（默认，缺省即 dag）= 按 depends_on 动态排波；phase = 预定义阶段档（ticket 带 phase 字段，按 D1..Dn 串行 + 每阶段干净 QA 门，见 SKILL『预定义阶段档』）。runOnce 据此走 runPhaseSerial 或动态 DAG。",
+      "enum": ["dag", "phase"]
+    },
+    "phase": {
+      "description": "plan_mode=phase 时当前正在跑的阶段标识（如 D1）。串行推进：本阶段 ticket 全 done 且过 QA 门 → 进下一阶段。dag 模式此字段忽略。",
+      "type": "string"
+    },
+    "aggressive_scope": {
+      "description": "mode=aggressive 的准入护栏。仅当值为 'dfix'（依赖浅+touches 窄的 D-FIX 小卡清扫）才允许 aggressive 跑；否则 runOnce 拒绝并报 exception『aggressive_not_allowed_on_mainline』（激进档不做主线，红队 #6）。",
+      "enum": ["dfix"]
+    },
+    "full_gate_red_streak": {
+      "description": "波末全量门连续 red 的波数计数。达 2 → 降档触发器 + exception（SKILL §4）。全绿一波清零（bumpFullGateRedStreak/resetFullGateRedStreak 维护）。",
+      "type": "integer",
+      "minimum": 0
+    },
+
+    "gates": {
+      "description": "最近一波合流后的全量门结果快照（L0 静态编译单测 / L1 集成对账 / L2 端侧 UI / L3 独立验收，见 SKILL §3）。连续 2 波 red → 降档触发器 + exception。派生进 manifest.gates。",
+      "type": "object",
+      "additionalProperties": {
+        "enum": ["pass", "fail", "skip", "pending"]
+      }
+    },
+
+    "escape": {
+      "description": "逃逸率按域归因（台账无 ticket 键，归到域，配额按域调节——SKILL §5 P2-12）。域 → 0~1 的比率。仅供降档/晋级参考，非硬门。",
+      "type": "object",
+      "additionalProperties": { "type": "number", "minimum": 0, "maximum": 1 }
+    },
+
+    "blueprint_hashes": {
+      "description": "各权威蓝图（字段表 / UI 索引 / 原型目录树）的内容 hash 快照。cron 唤醒先比对：hash 变 → 用 blueprint_refs 反查受影响 ticket 集置 stale + 该域 STOP 等人确认（SKILL §7 STOP-3）。键为蓝图标识，值为 hash 串。",
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+
+    "updated_at": {
+      "description": "本文件最后 save 时间（ISO8601 UTC）。每次 save(STATE) 刷新。",
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+
+  "_example": [
+    "──────────────────────────────────────────────────────────────",
+    "示例：一次跑到 W5 的 four-track 快照（占位符已按 stack-agnostic 填）。",
+    "此刻状态：SYS 底座 4 波耗尽全 done；W5 正在跑 BRD/WMS/PLT 三轨各 1 卡（running），",
+    "STR 轨还在等 WMS 前置未开工（current_ticket=null）；上一波 W4 全量门四级全绿；",
+    "有一个 stale ticket（蓝图字段翻案后被反查失效，等重入）。",
+    "把这份文件丢给任何新会话 → load 后立刻知道：下一步是等三个 running 收敛、",
+    "再算 W6 就绪集、STR 轨该不该开工——无需任何会话历史。",
+    "──────────────────────────────────────────────────────────────"
+  ],
+
+  "example": {
+    "mode": "four-track",
+    "wave_no": 5,
+    "updated_at": "2026-07-08T02:14:07Z",
+    "heartbeat": "2026-07-08T02:14:07Z",
+    "zombie_timeout": 5400,
+
+    "tickets": {
+      "SYS-INIT-001":   { "status": "done", "track": "SYS", "wave": 1, "attempts": 0 },
+      "SYS-AUTH-001":   { "status": "done", "track": "SYS", "wave": 2, "attempts": 0 },
+      "SYS-INFRA-001":  { "status": "done", "track": "SYS", "wave": 3, "attempts": 1 },
+      "SYS-MD-002":     { "status": "done", "track": "SYS", "wave": 4, "attempts": 0 },
+
+      "BRD-MD-001":     { "status": "done", "track": "BRD", "wave": 4, "attempts": 0 },
+      "BRD-MD-002":     { "status": "done", "track": "BRD", "wave": 4, "attempts": 0 },
+      "BRD-MD-003":     { "status": "running", "track": "BRD", "wave": 5, "attempts": 0,
+                          "heartbeat": "2026-07-08T02:11:52Z" },
+      "BRD-CORE-001":   { "status": "pending", "track": "BRD" },
+
+      "WMS-MD-001":     { "status": "done", "track": "WMS", "wave": 4, "attempts": 0 },
+      "WMS-MD-002":     { "status": "running", "track": "WMS", "wave": 5, "attempts": 1,
+                          "heartbeat": "2026-07-08T02:13:40Z" },
+      "WMS-DEMAND-001": { "status": "pending", "track": "WMS" },
+
+      "PLT-MD-001":     { "status": "done", "track": "PLT", "wave": 4, "attempts": 0 },
+      "PLT-MD-002":     { "status": "running", "track": "PLT", "wave": 5, "attempts": 0,
+                          "heartbeat": "2026-07-08T02:09:31Z" },
+      "PLT-MD-003":     { "status": "stale",  "track": "PLT", "wave": 4, "attempts": 0 },
+
+      "STR-OP-001":     { "status": "pending", "track": "STR" },
+      "STR-DEMAND-001": { "status": "pending", "track": "STR" }
+    },
+
+    "tracks": {
+      "SYS": { "branch": "track/SYS", "worktree": "code/wt/SYS", "port": 8081,
+               "repo_local": "code/wt/SYS/.m2", "current_ticket": null },
+      "BRD": { "branch": "track/BRD", "worktree": "code/wt/BRD", "port": 8082,
+               "repo_local": "code/wt/BRD/.m2", "current_ticket": "BRD-MD-003" },
+      "WMS": { "branch": "track/WMS", "worktree": "code/wt/WMS", "port": 8083,
+               "repo_local": "code/wt/WMS/.m2", "current_ticket": "WMS-MD-002" },
+      "PLT": { "branch": "track/PLT", "worktree": "code/wt/PLT", "port": 8084,
+               "repo_local": "code/wt/PLT/.m2", "current_ticket": "PLT-MD-002" },
+      "STR": { "branch": "track/STR", "worktree": "code/wt/STR", "port": 8085,
+               "repo_local": "code/wt/STR/.m2", "current_ticket": null }
+    },
+
+    "gates": { "L0": "pass", "L1": "pass", "L2": "pass", "L3": "pass" },
+
+    "escape": { "BRD": 0.03, "WMS": 0.08, "PLT": 0.00, "STR": 0.00 },
+
+    "blueprint_hashes": {
+      "字段表": "sha256:9f2c…a1",
+      "UI索引": "sha256:44be…7d",
+      "原型目录树": "sha256:c018…5e"
+    }
+  }
+}

@@ -1,0 +1,54 @@
+# 新增的五种权威（2026-11-23）—— 写进 doc/authority/<kind>.yaml，格式与 authority.schema.yaml 相同（records[]）
+# 每条都有稳定锚 id，ticket 用 blueprint_refs 引用，改了走 authority_lint diff → impact。
+# 按 SKILL.md §2 的判断清单启用。省略原因记入 PRD 或 requirements.yaml 的 meta.blueprint_omissions。
+
+# ── roles.yaml：角色与权限（至少两个角色时）────────────────────────
+kind: role
+records:
+  - id: ROLE:store_manager
+    title: 店长
+    status: active
+    body: 管本店的会员、券和流水，不能改券规则
+    permissions: [会员管理:增改查, 券核销, 流水查询与导出]
+    scope: 只看本店数据
+
+# ── states.yaml：状态机（有带状态的对象时，每个对象一条）──────────────
+# kind: state
+#   - id: STATE:order
+#     title: 订单
+#     status: active
+#     body: 下单后等收银确认，结账后完成；未结账可取消
+#     states: [待确认, 已结账, 已取消]
+#     transitions:
+#       - {from: 待确认, to: 已结账, by: 收银员, when: 现场收款后点结账}
+#       - {from: 待确认, to: 已取消, by: 顾客或收银员, when: 未结账前}
+
+# ── apis.yaml：接口契约（前后端分开并行开发，或有外部调用方时）──────
+# kind: api
+#   - id: API:order.create
+#     title: 顾客下单
+#     status: active
+#     method: POST
+#     path: /api/order
+#     request: {items: "[{dishId, qty}]", tableNo: string}
+#     response: {orderId: string, status: 待确认}
+#     errors: {40001: 菜品已下架, 40002: 活动单品超限}
+
+# ── integrations.yaml：外部集成（有外部服务时）──────────────────────
+# kind: integration
+#   - id: INT:wechat_login
+#     title: 微信登录
+#     status: active
+#     provider: 微信开放平台
+#     account_owner: 甲方（小程序主体）
+#     cost_owner: 甲方（认证费 300 元/年）
+#     body: 拿不到 AppID 前用模拟登录；上线前必须换真号
+
+# ── metrics.yaml：统计指标口径（有看板 / 报表的项目必写，甲方问"这个数怎么算的"就回这里）──
+# kind: metric
+#   - id: METRIC:daily_revenue
+#     title: 当日营业额
+#     status: active
+#     formula: 当日已结账订单实收金额之和（不含取消单，退款当日冲减）
+#     unit: 元
+#     data_source: t_order.paid_amount，按结账时间归日

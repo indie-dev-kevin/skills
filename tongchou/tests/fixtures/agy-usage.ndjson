@@ -1,0 +1,2 @@
+{"event":"init","conversation_id":"sample","init":{"model":"gemini-4-neon-high"}}
+{"event":"result","result":{"conversation_id":"sample","status":"SUCCESS","response":"完成","usage":{"input_tokens":89003,"output_tokens":29861,"thinking_tokens":10484,"cache_read_tokens":551190,"total_tokens":118864}}}

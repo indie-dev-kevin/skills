@@ -1,0 +1,20 @@
+{
+  "release": "2026-11-24",
+  "platform": "feishu_sheet",
+  "identity": "user",
+  "url": "",
+  "sheet": "验收问题",
+  "header_row": 1,
+  "period": "acceptance",
+  "columns": {"no": "A", "date": "B", "reporter": "C", "module": "D", "desc": "E",
+              "shot": "F", "ai_write": "G", "client_reply": "H", "recheck": "I"},
+  "header": ["编号", "日期", "提出人", "模块 / 页面", "问题描述", "截图", "处理情况", "甲方答复", "复测"],
+  "widths": {"desc": 320, "shot": 160, "ai_write": 320, "client_reply": 200},
+  "verify_channels": {
+    "backend": "真实 HTTP 调用 + 查库",
+    "admin": "Playwright，从登录页进入",
+    "mp": "miniprogram-automator 驱动微信开发者工具；H5 只做初筛"
+  },
+  "device_only": ["扫码", "定位", "蓝牙", "打印", "拍照", "订阅消息", "支付"],
+  "deploy": {"env": "staging", "command": "<部署到测试环境并跑 smoke 的命令>"}
+}

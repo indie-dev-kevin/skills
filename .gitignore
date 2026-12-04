@@ -6,3 +6,6 @@ __pycache__/
 .private-patterns
 # 统筹在项目里建的工作目录
 .tongchou/
+# 同步工具：本机源目录和改写规则、上次导出的基线，见 scripts/sync.py
+.sync.local.yaml
+.sync/

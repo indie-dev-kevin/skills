@@ -19,7 +19,7 @@ SELF = Path(__file__).resolve()
 
 FIXED = [
     ("本机路径", r"/Users/[A-Za-z0-9._-]+|/home/(?!runner\b)[A-Za-z0-9._-]+|/Volumes/[A-Za-z0-9._-]+"),
-    ("邮箱", r"[A-Za-z0-9._%+-]+@(?!(?:anthropic\.com|example\.(?:com|org|net)|users\.noreply\.github\.com|tianda\.studio)\b)"
+    ("邮箱", r"[A-Za-z0-9._%+-]+@(?!(?:anthropic\.com|example\.(?:com|org|net|invalid)|users\.noreply\.github\.com|tianda\.studio)\b)"
              r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
     ("IP", r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b)(?:\d{1,3}\.){3}\d{1,3}\b"),
     ("密钥", r"\bsk-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}"),

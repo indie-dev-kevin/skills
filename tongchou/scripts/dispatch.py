@@ -9,6 +9,7 @@
   dispatch.py batch 清单.yaml [--ws DIR]      （清单项可写 plan_only: true）
   dispatch.py verdict 任务号 pass|rework|reject [--note "..."] [--ws DIR]
   dispatch.py restore 任务号 [--dry-run] [--ws DIR]
+  dispatch.py pending [--ws DIR]
   dispatch.py stats [--ws DIR]
 
 常用选项：
@@ -37,6 +38,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -44,8 +46,9 @@ import signal
 import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from itertools import combinations
 from pathlib import Path
 
@@ -57,13 +60,20 @@ import audit  # noqa: E402
 import common  # noqa: E402
 import restore  # noqa: E402
 
-READONLY_ROUTES = {"look", "read-long", "research", "review"}
 PLAN_ONLY_PREFIX = "这一轮只读代码、写实施方案：要改哪些文件、每处怎么改、风险和要统筹定的点。不要改任何文件。"
 QUOTA_ERROR = re.compile(
     r"(?<![a-z0-9])(?:rate[ _-]*limits?|usage[ _-]*limits?|quota|429|insufficient|"
     r"exceeded|credits|overloaded|try[ _-]+again[ _-]+later)(?![a-z0-9])|额度|限流",
     re.IGNORECASE,
 )
+NETWORK_ERROR = re.compile(
+    r"^EOF\b|[:：]\s*EOF\b|\b(?:unexpected EOF|desc\s*=\s*EOF|stream disconnected|ECONNRESET|"
+    r"connection reset|connection refused|connection aborted|error sending request|network error|"
+    r"503 Service Unavailable|502 Bad Gateway|failed to establish a new connection|"
+    r"remote end closed connection|broken pipe)\b",
+    re.IGNORECASE,
+)
+ENV_ERROR = re.compile(r"\bcommand not found\b", re.IGNORECASE)
 
 
 def git_head(cwd: Path) -> str | None:
@@ -93,7 +103,7 @@ def timeout_seconds(a, worker: dict, default: int) -> int:
 
 
 def run_command(cmd: list[str], *, timeout: int, cd: Path | None = None,
-                input_text: str | None = None,
+                input_text: str | None = None, prompt: str = "",
                 env: dict[str, str] | None = None) -> tuple[dict, str | None, str | None]:
     start = time.monotonic()
     try:
@@ -108,6 +118,8 @@ def run_command(cmd: list[str], *, timeout: int, cd: Path | None = None,
         try:
             stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
             result = dict(ok=proc.returncode == 0, exit=proc.returncode)
+            if not result["ok"]:
+                result["_cli_network_error"] = cli_network_failure(stdout, stderr, prompt)
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
             # CLI 可能启动 shell 或测试进程。超时时一起结束，避免下一次派活与其重叠。
             try:
@@ -177,11 +189,12 @@ def run_codex(a, text: str, out: Path, opts: dict, cd: Path, worker: dict,
     cmd.append(text)
     base = git_head(cd)
     dirty = git_dirty(cd)
-    result, stdout, stderr = run_command(cmd, timeout=timeout_seconds(a, worker, 10800), env=worker_env)
+    result, stdout, stderr = run_command(cmd, timeout=timeout_seconds(a, worker, 10800), prompt=text, env=worker_env)
     if stdout is not None:
         log = log_path(out)
         log.write_text(stdout + "\n--- stderr ---\n" + stderr, encoding="utf-8")
         result["log"] = str(log)
+        result.update(common.stream_metadata(stdout))
     return dict(cd=str(cd), base_commit=base, dirty_before=dirty,
                 search=bool(a.search or opts.get("search")), effort=effort or "high", **result)
 
@@ -198,13 +211,14 @@ def run_cli(a, text: str, out: Path, worker: dict, cd: Path,
     base = git_head(cd)
     dirty = git_dirty(cd)
     result, stdout, stderr = run_command(cmd, cd=cd, timeout=timeout_seconds(a, worker, 10800),
-                                         input_text=text if via == "stdin" else None, env=worker_env)
+                                         input_text=text if via == "stdin" else None, prompt=text, env=worker_env)
     if stdout is not None:
         out.write_text(common.extract_stream_result(stdout), encoding="utf-8")
         log = log_path(out)
         log_body = stdout + ("\n--- stderr ---\n" + stderr if stderr else "")
         log.write_text(log_body, encoding="utf-8")
         result["log"] = str(log)
+        result.update(common.stream_metadata(stdout))
     return dict(cd=str(cd), base_commit=base, dirty_before=dirty, **result)
 
 
@@ -304,7 +318,7 @@ def output_path(a, ws: Path, *, batch_index: int | None = None) -> Path:
 def is_readonly(a) -> bool:
     if getattr(a, "plan_only", False):
         return True
-    return a.readonly if a.readonly is not None else a.target in READONLY_ROUTES
+    return a.readonly if a.readonly is not None else a.target in common.READONLY_ROUTES
 
 
 def run_worker(a, text: str, out: Path, cd: Path, name: str, opts: dict, routing: dict,
@@ -329,21 +343,87 @@ def output_stamp(out: Path) -> tuple[int, int, int, int] | None:
     return stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size
 
 
-def quota_failure(res: dict, text: str, output: Path | None) -> bool:
+def quota_failure(res: dict, diagnostic: str) -> bool:
     if res["ok"] or res.get("error") == "超时":
         return False
     if res.get("status") == 429:
         return True
-    diagnostic = res.get("error", "") if "status" in res else ""
+    if "status" in res:
+        diagnostic = res.get("error", "") + "\n" + diagnostic
+    return QUOTA_ERROR.search(diagnostic) is not None
+
+
+def without_prompt_echo(source: str, text: str) -> str:
+    if not text.strip():
+        return source
+    return f"\n{source}\n".replace(f"\n{text.strip()}\n", "\n")
+
+
+def failure_sources(res: dict, text: str, output: Path | None) -> tuple[str, str]:
+    log_text = ""
     if res.get("log"):
         log_text = Path(res["log"]).read_text(encoding="utf-8", errors="replace")
-        # 有的 CLI 会把提示词原样回显。提示词本身可能就在讨论额度。
-        if text.strip():
-            log_text = f"\n{log_text}\n".replace(f"\n{text.strip()}\n", "\n")
-        diagnostic += "\n" + log_text[-3000:]  # 只看末尾：Codex 日志里有它读过的代码，全文扫会误判
-    if output is not None:
-        diagnostic += "\n" + output.read_text(encoding="utf-8", errors="replace")[-3000:]
-    return QUOTA_ERROR.search(diagnostic) is not None
+        log_text = without_prompt_echo(log_text, text)
+    answer = output.read_text(encoding="utf-8", errors="replace") if output is not None else ""
+    return log_text, answer
+
+
+def terminal_event_messages(event: dict):
+    kind = event.get("type")
+    if kind in ("error", "turn.failed"):
+        error = event.get("error") or event.get("message")
+        yield str(error.get("message", "") if isinstance(error, dict) else error or "")
+    elif kind == "result" and event.get("is_error"):
+        errors = event.get("errors") or event.get("error") or event.get("result")
+        yield from map(str, errors if isinstance(errors, list) else [errors or ""])
+    elif event.get("event") == "result" and isinstance(event.get("result"), dict):
+        yield str(event["result"].get("error") or "")
+
+
+def terminal_diagnostics(source: str):
+    """只扫描末尾 3000 字符，JSON 事件中只读终止错误。"""
+    start = max(0, len(source) - 3000)
+    line_start = source.rfind("\n", 0, start) + 1
+    if line_start < start and source[line_start:start].lstrip().startswith("{"):
+        end = source.find("\n", start)
+        start = len(source) if end < 0 else end + 1
+    for line in source[start:].splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            yield line
+            continue
+        event = common.stream_event(line)
+        if event is not None:
+            yield from terminal_event_messages(event)
+
+
+def cli_network_failure(stdout: str, stderr: str, prompt: str) -> bool:
+    # CLI 原样回显的提示词可能就在讨论网络错误。
+    if any(NETWORK_ERROR.search(message) for message in terminal_diagnostics(without_prompt_echo(stderr, prompt))):
+        return True
+    for line in without_prompt_echo(stdout, prompt).splitlines():
+        event = common.stream_event(line)
+        if event is not None and any(NETWORK_ERROR.search(message) for message in terminal_event_messages(event)):
+            return True
+    return False
+
+
+def failure_code(res: dict, text: str, output: Path | None) -> str:
+    cli_network_error = res.pop("_cli_network_error", False)
+    error = res.get("error") or ""
+    if error == "超时":
+        return "timeout"
+    if error.startswith("命令启动失败：") or res.get("exit") == 127:
+        return "env"
+    sources = failure_sources(res, text, output)
+    if quota_failure(res, "\n".join(source[-3000:] for source in sources)):
+        return "quota"
+    if cli_network_error or res.get("status") in (502, 503) or NETWORK_ERROR.search(error):
+        return "network"
+    messages = [error, *(message for source in sources for message in terminal_diagnostics(source))]
+    if any(ENV_ERROR.search(message) for message in messages):
+        return "env"
+    return "worker_error"
 
 
 def archive_failure(out: Path, name: str, produced: bool, res: dict) -> Path:
@@ -418,6 +498,19 @@ def dispatch(a, routing: dict) -> int:
         snap = restore.create_snapshot(ws, cd, a.task or a.target, skip_snapshot=a.no_snapshot)
     else:
         snap = dict(tag=None, snapshot_ref=None, backup=None, trash=None)
+    try:
+        show_pending_hint(common.read_ledger(ws), file=sys.stderr)
+        if a.task and not readonly and route not in common.READONLY_ROUTES:
+            task_root = common.base_task(a.task)
+
+            def redispatch_verdict(task, _attempt):
+                if task == task_root:
+                    return "rework", "同任务号再次派活（自动）"
+                return None
+
+            common.append_pending_verdicts(ws, redispatch_verdict)
+    except (Exception, SystemExit) as error:  # 待验收提示和自动结论不能阻止派活
+        print("待验收账本读取或回写失败（继续派活）：" + " ".join(str(error).splitlines()), file=sys.stderr)
     fallback_from = None
     for index, name in enumerate(candidates):
         worker = routing["workers"][name]
@@ -429,44 +522,58 @@ def dispatch(a, routing: dict) -> int:
             w_env = restore.build_worker_env(ws, cd, Path(snap["trash"]), shim_dir=shim_dir)
             w_env["TONGCHOU_PROGRESS"] = str(progress)
             attempt_text = append_progress_instruction(text, progress)
-        previous = output_stamp(out)
-        res = run_worker(a, attempt_text, out, cd, name, opts, routing, worker_env=w_env)
-        if executes:
-            res.update(
-                snapshot_tag=snap["tag"],
-                snapshot_ref=snap["snapshot_ref"],
-                backup=snap["backup"],
-                trash=snap["trash"],
+        retry_of_network = False
+        while True:
+            previous = output_stamp(out)
+            started_at = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S.%f%z")
+            res = run_worker(a, attempt_text, out, cd, name, opts, routing, worker_env=w_env)
+            if executes:
+                res.update(
+                    snapshot_tag=snap["tag"],
+                    snapshot_ref=snap["snapshot_ref"],
+                    backup=snap["backup"],
+                    trash=snap["trash"],
+                )
+            else:
+                res.update(snapshot_ref=None, backup=None, trash=None)
+            current = output_stamp(out)
+            produced = current is not None and current != previous
+            code = None if res["ok"] else failure_code(res, attempt_text, out if produced else None)
+            if code:
+                res["failure_code"] = code
+            retry_network = code == "network" and not retry_of_network
+            switch_worker = code == "quota" and index + 1 < len(candidates)
+            more_attempts = retry_network or switch_worker
+            attempt_out = archive_failure(out, name, produced, res) if more_attempts else out
+            if executes:
+                res["progress"] = str(progress)
+                audit_attempt(res, attempt_out, cd, snap["trash"], progress)
+            if getattr(a, "plan_only", False):
+                res["phase"] = "plan"
+            if retry_of_network:
+                res["retry_of_network"] = True
+            model = worker.get("model")
+            common.record(
+                ws, type="dispatch", started_at=started_at, task=a.task, pool=pool, route=route, worker=name,
+                model=model, prompt=a.prompt or "(--text)", out=str(attempt_out), fallback_from=fallback_from,
+                fallback_reason="额度/限流" if fallback_from else None, **pin_fields, **res,
             )
-        else:
-            res.update(snapshot_ref=None, backup=None, trash=None)
-        current = output_stamp(out)
-        produced = current is not None and current != previous
-        has_fallback = index + 1 < len(candidates)
-        quota = (pin is not None or has_fallback) and quota_failure(res, attempt_text, out if produced else None)
-        retry = has_fallback and quota
-        attempt_out = archive_failure(out, name, produced, res) if retry else out
-        if executes:
-            res["progress"] = str(progress)
-            audit_attempt(res, attempt_out, cd, snap["trash"], progress)
-        if getattr(a, "plan_only", False):
-            res["phase"] = "plan"
-        model = worker.get("model")
-        common.record(ws, type="dispatch", task=a.task, pool=pool, route=route, worker=name, model=model,
-                      prompt=a.prompt or "(--text)", out=str(attempt_out), fallback_from=fallback_from,
-                      fallback_reason="额度/限流" if fallback_from else None, **pin_fields, **res)
-        report_attempt(
-            name, model, attempt_out, res,
-            restore_target=(a.task or snap["tag"]) if not retry else None,
-        )
-        if pin and quota:
+            report_attempt(
+                name, model, attempt_out, res,
+                restore_target=(a.task or snap["tag"]) if not more_attempts else None,
+            )
+            if not retry_network:
+                break
+            print("网络错误 → 重试一次", flush=True)
+            retry_of_network = True
+        if pin and code == "quota":
             unpin = "dispatch.py unpin"
             if pin_task is not None:
                 unpin += f" --task {shlex.quote(pin_task)}"
             if a.ws:
                 unpin += f" --ws {shlex.quote(a.ws)}"
             print(f"点名的 {pinned} 额度用完；{unpin} 取消点名或换一个", file=sys.stderr)
-        if not retry:
+        if not switch_worker:
             return 0 if res["ok"] else 1
         display_name = "Codex" if name == "codex" else name
         print(f"{display_name} 额度/限流 → 换 {candidates[index + 1]}", flush=True)
@@ -599,16 +706,91 @@ def use_pool(a) -> int:
     return 0
 
 
+def parse_ledger_time(value) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z"):
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def attempt_start(attempt: dict) -> datetime | None:
+    if attempt.get("started_at") not in (None, ""):
+        return parse_ledger_time(attempt["started_at"])
+    recorded_at = parse_ledger_time(attempt.get("ts"))
+    seconds = attempt.get("seconds")
+    if recorded_at is None or type(seconds) not in (int, float) or seconds < 0:
+        return None
+    try:
+        return recorded_at - timedelta(seconds=seconds)
+    except (ValueError, OverflowError):
+        return None
+
+
+def ledger_with_zhixing_verdicts(ws: Path, *, persist: bool = False) -> list[dict]:
+    root = ws.parent
+    states = [root / "doc" / "waves" / "state.json", *sorted(root.glob("doc-*/waves/state.json"))]
+    statuses = defaultdict(list)
+    for path in states:
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        tickets = state.get("tickets") if isinstance(state, dict) else None
+        if isinstance(tickets, dict):
+            for task, ticket in tickets.items():
+                if isinstance(ticket, dict) and isinstance(ticket.get("status"), str):
+                    statuses[task].append((ticket["status"], parse_ledger_time(ticket.get("updated_at"))))
+    verdicts = {"done": "pass", "escalated": "reject", "failed": "rework"}
+
+    def zhixing_verdict(task, attempt):
+        updates = statuses.get(task, ())
+        values = {status for status, _ in updates}
+        if len(values) == 1:
+            status, = values
+            started_at = attempt_start(attempt)
+            if status in verdicts and started_at is not None and any(
+                updated_at is not None and updated_at > started_at for _, updated_at in updates
+            ):
+                return verdicts[status], f"zhixing 票已 {status}（自动）"
+        return None
+
+    if persist and statuses:
+        return common.append_pending_verdicts(ws, zhixing_verdict)
+    rows = common.read_ledger(ws)
+    return rows + list(common.pending_verdict_rows(rows, zhixing_verdict))
+
+
+def show_pending_hint(rows: list[dict], *, file=None) -> None:
+    count = len(common.pending_dispatches(rows))
+    if count:
+        print(f"待验收 {count} 条（dispatch.py pending 看明细）", file=file, flush=True)
+
+
+def show_pending(a) -> int:
+    pending = common.pending_dispatches(ledger_with_zhixing_verdicts(common.ws_dir(a.ws), persist=True))
+    print("任务号\t路由\t执行者\t派活时间\t产出文件")
+    for task, row in pending.items():
+        print("\t".join((task, row.get("route") or "-", row.get("worker") or "-",
+                         row.get("started_at") or row.get("ts") or "-", row.get("out") or "-")))
+    print(f"待验收 {len(pending)} 条")
+    return 0
+
+
 def show_stats(a) -> int:
     routing = common.load_routing()
     pool = common.current_pool(routing)
     ws = common.ws_dir(a.ws)
     groups = defaultdict(list)
-    for row in common.read_ledger(ws):
+    ledger = ledger_with_zhixing_verdicts(ws)
+    for row in ledger:
         if row.get("type") == "restore":
             continue
         groups[row.get("route") or "-", row.get("worker") or "-"].append(row)
-    print("route\tworker\t次数\t执行成功\t兜底次数\tpass\trework\treject\t平均耗时(s)")
+    print("route\tworker\t次数\t执行成功\t兜底次数\tpass\trework\treject\t平均耗时(s)\t失败原因\t总 token（输入/输出）")
     print(f"当前池：{pool}")
     status = common.pin_status(ws, routing)
     if status:
@@ -618,10 +800,20 @@ def show_stats(a) -> int:
         durations = [row["seconds"] for row in attempts if type(row.get("seconds")) in (int, float)]
         verdicts = [row.get("verdict") for row in rows if row.get("type") == "verdict"]
         average = f"{sum(durations) / len(durations):.1f}" if durations else "-"
+        failures = Counter(row["failure_code"] for row in attempts if not row.get("ok") and row.get("failure_code"))
+        reasons = " ".join(f"{code}:{count}" for code, count in sorted(failures.items())) or "-"
+        totals = Counter()
+        for row in attempts:
+            usage = row.get("usage") or {}
+            for key in ("input_tokens", "output_tokens"):
+                if type(usage.get(key)) is int:
+                    totals[key] += usage[key]
+        tokens = f"{totals.get('input_tokens', '-')}/{totals.get('output_tokens', '-')}" if totals else "-"
         values = [route, worker, len(attempts), sum(bool(row.get("ok")) for row in attempts),
-                  sum(bool(row.get("fallback_from")) for row in attempts),
-                  *(verdicts.count(verdict) for verdict in common.VERDICTS), average]
+                  sum(bool(row.get("fallback_from")) and not row.get("retry_of_network") for row in attempts),
+                  *(verdicts.count(verdict) for verdict in common.VERDICTS), average, reasons, tokens]
         print("\t".join(map(str, values)))
+    show_pending_hint(ledger)
     return 0
 
 
@@ -681,6 +873,8 @@ def main() -> int:
         restore.cleanup_old_trash(common.ws_dir(parsed.ws))
         return run_restore(parsed)
     parsed = parser.parse_args(args)
+    if command == "pending":
+        return show_pending(parsed)
     restore.cleanup_old_trash(common.ws_dir(parsed.ws))
     return show_stats(parsed)
 

@@ -49,6 +49,44 @@ with (calls / "calls.jsonl").open("a") as handle:
                                  "TONGCHOU_WORKDIR", "TONGCHOU_PROGRESS",
                              )}}) + "\n")
 behavior = json.loads(os.environ.get("FAKE_BEHAVIOR", "{}")).get(name)
+if isinstance(behavior, list):
+    worker_calls = sum(json.loads(line)["name"] == name for line in (calls / "calls.jsonl").read_text().splitlines())
+    behavior = behavior[min(worker_calls - 1, len(behavior) - 1)]
+if behavior == "network":
+    if output:
+        output.write_text("partial network draft", encoding="utf-8")
+        print(json.dumps({"type": "turn.failed", "error": {"message": "stream disconnected: unexpected EOF"}}))
+    else:
+        print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": "EOF"}}))
+    sys.exit(1)
+if behavior == "tool-network":
+    print(json.dumps({"type": "item.completed", "item": {"type": "command_execution",
+                                                        "aggregated_output": "network error: ECONNRESET"}}))
+    print("ordinary execution error", file=sys.stderr)
+    sys.exit(2)
+if behavior == "old-network":
+    print("network error: ECONNRESET\n" + "x" * 3100, file=sys.stderr)
+    sys.exit(2)
+if behavior == "stderr-network":
+    print("provider connection refused", file=sys.stderr)
+    sys.exit(1)
+if behavior == "network-in-output":
+    answer = "改了 3 个文件；跑集成测试时 psql: connection refused，没能验证。"
+    if output:
+        output.write_text(answer, encoding="utf-8")
+    else:
+        print(answer)
+    sys.exit(1)
+if behavior == "stream-answer-network":
+    print(json.dumps({"type": "result", "is_error": False, "result": "psql: connection refused"}))
+    sys.exit(1)
+if behavior == "stream-error-network":
+    print(json.dumps({"type": "result", "is_error": True, "errors": ["provider connection refused"]}))
+    sys.exit(1)
+if behavior == "exit127":
+    sys.exit(127)
+if behavior == "not-found":
+    sys.exit("runner: command not found: dependency")
 if behavior == "timeout":
     print("partial output: RATE LIMIT", flush=True)
     time.sleep(10)
@@ -180,6 +218,338 @@ def calls(root):
 
 def read_jsonl(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def seed_ledger(root, entries):
+    path = root / ".tongchou" / "ledger.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in entries), encoding="utf-8")
+    return path
+
+
+def test_pending_uses_latest_successful_writing_dispatch_and_later_verdict(workspace):
+    root, _ = workspace
+    old = {"task": "LEGACY", "route": "code", "worker": "codex", "ok": True,
+           "ts": "2026-11-30T09:00:00-0800", "out": "legacy.md"}
+    entry = {"type": "dispatch", "task": "T1", "route": "code", "worker": "codex", "ok": True}
+    ledger = seed_ledger(root, [
+        old, {**entry, "task": "CLOSED"}, {"type": "verdict", "task": "CLOSED", "verdict": "pass"},
+        entry, {"type": "verdict", "task": "T1", "verdict": "reject"},
+        {**entry, "ok": False}, {**entry, "worker": "gemini-agent", "fallback_from": "codex",
+                                 "started_at": "10:00", "out": "result.md"},
+        {**entry, "ok": False, "worker": "claude-headless", "out": "failed.md"},
+        {**entry, "phase": "plan", "out": "plan.md"}, {**entry, "task": "PLAN", "phase": "plan"},
+        *({**entry, "task": route, "route": route} for route in ("look", "read-long", "research", "review")),
+        {**entry, "task": "FAIL", "ok": False}, {**entry, "task": ""},
+    ])
+    before = ledger.read_bytes()
+    result = run(root, "pending", "--ws", ledger.parent)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[1:] == [
+        "LEGACY\tcode\tcodex\t2026-11-30T09:00:00-0800\tlegacy.md",
+        "T1\tcode\tgemini-agent\t10:00\tresult.md",
+        "待验收 2 条",
+    ]
+    stats = run(root, "stats")
+    assert stats.returncode == 0, stats.stderr
+    assert stats.stdout.splitlines()[-1] == "待验收 2 条（dispatch.py pending 看明细）"
+    legacy = next(line for line in stats.stdout.splitlines() if line.startswith("code\tcodex\t"))
+    assert legacy.split("\t")[-2:] == ["-", "-"]
+    assert ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize("before,after", [("T3", "T3"), ("T3", "T3-r2"), ("T3-r2", "T3-r3")])
+def test_redispatch_records_rework_for_previous_success(workspace, monkeypatch, before, after):
+    root, _ = workspace
+    original = {"type": "dispatch", "task": before, "route": "code", "worker": "codex", "ok": True}
+    seed_ledger(root, [original])
+    monkeypatch.setenv("FAKE_BEHAVIOR", '{"codex":"quota"}')
+    result = run(root, "code", "--task", after, "--text", "redo", "--out", "new.md")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[0].startswith("codex 失败 ")
+    assert "待验收 1 条（dispatch.py pending 看明细）" in result.stderr
+    _, verdict, failed, success = rows(root)
+    assert {k: v for k, v in verdict.items() if k != "ts"} == {
+        "type": "verdict", "task": before, "route": "code", "worker": "codex", "verdict": "rework",
+        "note": "同任务号再次派活（自动）", "auto": True,
+    }
+    assert failed["ok"] is False and success["ok"] is True
+    assert success["task"] == after
+    pending = run(root, "pending")
+    assert pending.returncode == 0, pending.stderr
+    assert pending.stdout.splitlines()[1].startswith(f"{after}\tcode\tclaude-headless\t")
+    assert pending.stdout.splitlines()[-1] == "待验收 1 条"
+
+
+@pytest.mark.parametrize("args", [("review", "--of", "T3"), ("look",), ("code", "--plan-only")])
+def test_readonly_redispatch_preserves_pending_attempt(workspace, args):
+    root, _ = workspace
+    assert run(root, "code", "--task", "T3", "--text", "implement", "--out", "impl.md").returncode == 0
+    result = run(root, *args, "--task", "T3", "--text", "inspect", "--out", "inspection.md")
+    assert result.returncode == 0, result.stderr
+    assert [row["type"] for row in rows(root)] == ["dispatch", "dispatch"]
+    assert str(root / "impl.md") in run(root, "pending").stdout
+
+
+@pytest.mark.parametrize("task_args", [(), ("--task", "T3")])
+def test_corrupt_ledger_warns_once_and_still_dispatches(workspace, task_args):
+    root, _ = workspace
+    ledger = seed_ledger(root, [])
+    damaged = b'{"type":"dispatch"\n'
+    ledger.write_bytes(damaged)
+    result = run(root, "code", *task_args, "--text", "implement")
+    assert result.returncode == 0, result.stderr
+    assert "账本" in result.stderr and len(result.stderr.splitlines()) == 1
+    assert [call["name"] for call in calls(root)] == ["codex"]
+    original, new_row = ledger.read_bytes().splitlines(keepends=True)
+    assert original == damaged and json.loads(new_row)["ok"] is True
+
+
+def test_dispatch_pending_hint_is_on_stderr_and_keeps_stdout_first_line(workspace):
+    root, _ = workspace
+    assert run(root, "code", "--task", "T3", "--text", "implement").returncode == 0
+    result = run(root, "code", "--task", "T4", "--text", "implement", "--out", "result.md")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[0].startswith("codex 成功 ")
+    assert "待验收" not in result.stdout
+    assert result.stderr.splitlines() == ["待验收 1 条（dispatch.py pending 看明细）"]
+
+
+def test_pending_persists_fresh_zhixing_verdicts_once(workspace):
+    root, _ = workspace
+    statuses = {"T1": "done", "T2": "escalated", "T3": "failed", "T4": "running"}
+    entry = {"type": "dispatch", "route": "write", "worker": "claude-headless", "ok": True,
+             "started_at": "2026-12-02T10:00:00-0800"}
+    initial = [{**entry, "task": f"{task}-r2"} for task in (*statuses, "UNKNOWN")]
+    ledger = seed_ledger(root, initial)
+    original = ledger.read_bytes()
+    snapshots = {}
+    for doc, tasks in (("doc", ("T1", "T4")), ("doc-v2", ("T2", "T3"))):
+        state = root / doc / "waves" / "state.json"
+        state.parent.mkdir(parents=True)
+        snapshots[state] = json.dumps({"tickets": {
+            task: {"status": statuses[task], "updated_at": "2026-12-02T18:00:01+00:00"} for task in tasks
+        }})
+        state.write_text(snapshots[state], encoding="utf-8")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: run(root, "pending", "--ws", root), range(2)))
+    assert all(result.returncode == 0 for result in results), [result.stderr for result in results]
+    assert all(result.stdout.splitlines()[-1].startswith("待验收 2 条") for result in results)
+    verdicts = rows(root)[len(initial):]
+    assert [(row["task"], row["verdict"], row["note"]) for row in verdicts] == [
+        ("T1-r2", "pass", "zhixing 票已 done（自动）"),
+        ("T2-r2", "reject", "zhixing 票已 escalated（自动）"),
+        ("T3-r2", "rework", "zhixing 票已 failed（自动）"),
+    ]
+    assert all(row["auto"] and row["worker"] == "claude-headless" for row in verdicts)
+    assert ledger.read_bytes().startswith(original)
+    assert all(state.read_text(encoding="utf-8") == content for state, content in snapshots.items())
+
+
+@pytest.mark.parametrize("attempt_times,updated_at,accepted", [
+    ({"started_at": "2026-12-02T10:00:00.600-0800"}, "2026-12-02T18:00:00.500Z", False),
+    ({"started_at": "2026-12-02T10:00:00-0800"}, "2026-12-02T18:00:00Z", False),
+    ({"started_at": "2026-12-02T10:00:00-0800"}, "2026-12-02T18:00:00.100Z", True),
+    ({"ts": "2026-12-02T10:00:05-0800", "seconds": 5}, "2026-12-02T18:00:01Z", True),
+    ({"ts": "2026-12-02T10:00:05-0800", "seconds": 5}, "2026-12-02T17:59:59Z", False),
+    ({"started_at": "invalid", "ts": "2026-12-02T10:00:05-0800", "seconds": 5},
+     "2026-12-02T18:00:01Z", False),
+    ({"started_at": "2026-12-02T10:00:00-0800"}, "invalid", False),
+    ({"started_at": "2026-12-02T10:00:00-0800"}, None, False),
+])
+def test_pending_requires_zhixing_update_after_attempt_start(workspace, attempt_times, updated_at, accepted):
+    root, _ = workspace
+    seed_ledger(root, [{"task": "T3", "route": "code", "worker": "codex", "ok": True, **attempt_times}])
+    state = root / "doc" / "waves" / "state.json"
+    state.parent.mkdir(parents=True)
+    ticket = {"status": "done"}
+    if updated_at is not None:
+        ticket["updated_at"] = updated_at
+    state.write_text(json.dumps({"tickets": {"T3": ticket}}), encoding="utf-8")
+    result = run(root, "pending")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == f"待验收 {0 if accepted else 1} 条"
+    assert [row.get("verdict") for row in rows(root)[1:]] == (["pass"] if accepted else [])
+
+
+def test_stats_merges_fresh_zhixing_verdict_without_writing_ledger(workspace):
+    root, _ = workspace
+    ledger = seed_ledger(root, [{"task": "T3", "route": "code", "worker": "codex", "ok": True,
+                                 "started_at": "2026-12-02T10:00:00-0800"}])
+    state = root / "doc" / "waves" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"tickets":{"T3":{"status":"done","updated_at":"2026-12-02T18:00:01Z"}}}', encoding="utf-8")
+    before = ledger.read_bytes()
+    result = run(root, "stats")
+    assert result.returncode == 0, result.stderr
+    summary = next(line for line in result.stdout.splitlines() if line.startswith("code\tcodex\t"))
+    assert summary.split("\t")[2:8] == ["1", "1", "0", "1", "0", "0"]
+    assert "待验收" not in result.stdout
+    assert ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize("behavior,code", [
+    ("quota", "quota"), ("error", "worker_error"), ("tool-network", "worker_error"), ("old-network", "worker_error"),
+    ("exit127", "env"), ("not-found", "env"), ("missing-executable", "env"),
+])
+def test_failure_codes_do_not_retry_quota_env_or_worker_errors(workspace, monkeypatch, behavior, code):
+    root, routing = workspace
+    target = "codex"
+    if behavior == "missing-executable":
+        target = "claude-headless"
+        routing["workers"][target]["cmd"] = [str(root / "missing")]
+        write_yaml(root / "routing.yaml", routing)
+    monkeypatch.setenv("FAKE_BEHAVIOR", json.dumps({"codex": behavior}))
+    result = run(root, target, "--task", "T1", "--text", "work", "--out", "res.md")
+    assert result.returncode == 1, result.stderr
+    assert "网络错误 → 重试一次" not in result.stdout
+    attempt, = rows(root)
+    assert attempt["ok"] is False and attempt["failure_code"] == code
+    assert "retry_of_network" not in attempt
+
+
+@pytest.mark.parametrize("target,worker,behavior", [
+    ("code", "codex", "network-in-output"),
+    ("claude-headless", "claude", "network-in-output"),
+    ("claude-headless", "claude", "stream-answer-network"),
+    ("code", "codex", "tool-network"),
+])
+def test_answer_and_tool_network_text_do_not_retry(workspace, monkeypatch, target, worker, behavior):
+    root, _ = workspace
+    monkeypatch.setenv("FAKE_BEHAVIOR", json.dumps({worker: [behavior, "success"]}))
+    result = run(root, target, "--no-fallback", "--task", "T1", "--text", "work", "--out", "res.md")
+    assert result.returncode == 1, result.stderr
+    failed, = rows(root)
+    assert failed["failure_code"] == "worker_error"
+    assert [call["name"] for call in calls(root)] == [worker]
+    assert "网络错误 → 重试一次" not in result.stdout
+
+
+def test_echoed_prompt_with_network_text_does_not_retry(workspace, monkeypatch):
+    root, _ = workspace
+    monkeypatch.setenv("FAKE_BEHAVIOR", '{"codex":["error","success"]}')
+    result = run(root, "code", "--task", "T1", "--text", "查一下 psql: connection refused 的原因")
+    assert result.returncode == 1, result.stderr
+    failed, = rows(root)
+    assert failed["failure_code"] == "worker_error"
+    assert [call["name"] for call in calls(root)] == ["codex"]
+
+
+@pytest.mark.parametrize("behavior", ["stderr-network", "stream-error-network"])
+def test_cli_terminal_network_error_retries_without_fallback(workspace, monkeypatch, behavior):
+    root, _ = workspace
+    monkeypatch.setenv("FAKE_BEHAVIOR", json.dumps({"claude": [behavior, "success"]}))
+    result = run(root, "claude-headless", "--no-fallback", "--task", "T1", "--text", "work")
+    assert result.returncode == 0, result.stderr
+    failed, success = rows(root)
+    assert failed["failure_code"] == "network" and success["retry_of_network"] is True
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("second", ["success", "network", "quota"])
+def test_network_attempt_retries_once_then_uses_quota_fallback_rules(workspace, monkeypatch, pinned, second):
+    root, _ = workspace
+    if pinned:
+        assert run(root, "pin", "codex").returncode == 0
+    monkeypatch.setenv("FAKE_BEHAVIOR", json.dumps({"codex": ["network", second]}))
+    result = run(root, "code", "--task", "T1", "--text", "work", "--out", "res.md")
+    fallback = second == "quota" and not pinned
+    assert result.returncode == (0 if second == "success" or fallback else 1), result.stderr
+    assert result.stdout.count("网络错误 → 重试一次") == 1
+    attempts = rows(root)
+    assert len(attempts) == 2 + fallback
+    first, retry = attempts[:2]
+    assert first["failure_code"] == "network" and first["ok"] is False
+    assert "retry_of_network" not in first
+    assert retry["retry_of_network"] is True and retry["worker"] == first["worker"]
+    assert retry["fallback_from"] is None
+    assert first["out"] != retry["out"] and first["log"] != retry["log"]
+    assert Path(first["out"]).read_text(encoding="utf-8") == "partial network draft"
+    assert "unexpected EOF" in Path(first["log"]).read_text(encoding="utf-8")
+    invocations = calls(root)
+    assert invocations[0]["args"] == invocations[1]["args"]
+    assert retry.get("failure_code") == (None if second == "success" else second)
+    assert "待验收" not in result.stdout
+    if fallback:
+        assert attempts[2]["fallback_from"] == "codex" and attempts[2]["worker"] == "claude-headless"
+    stats = run(root, "stats")
+    tally = {"success": "network:1", "network": "network:2", "quota": "network:1 quota:1"}
+    assert tally[second] in stats.stdout
+
+
+def test_agy_result_eof_retries_same_worker_after_quota_fallback(workspace, monkeypatch):
+    root, routing = workspace
+    routing["pools"]["codex"]["code"]["fallback"] = ["gemini-agent", "claude-headless"]
+    write_yaml(root / "routing.yaml", routing)
+    monkeypatch.setenv("FAKE_BEHAVIOR", '{"codex":"quota","agy":["network","success"]}')
+    result = run(root, "code", "--task", "T1", "--text", "work", "--out", "res.md")
+    assert result.returncode == 0, result.stderr
+    quota, network, success = rows(root)
+    assert quota["failure_code"] == "quota"
+    assert network["failure_code"] == "network" and network["fallback_from"] == "codex"
+    assert success["ok"] and success["retry_of_network"] and success["fallback_from"] == "codex"
+    assert [call["name"] for call in calls(root)] == ["codex", "agy", "agy"]
+
+
+@pytest.mark.parametrize("second_claude,exit_code", [("success", 0), ("network", 1)])
+def test_network_retry_is_per_worker_and_counts_one_fallback(workspace, monkeypatch, second_claude, exit_code):
+    root, _ = workspace
+    monkeypatch.setenv("FAKE_BEHAVIOR", json.dumps({
+        "codex": ["network", "quota"], "claude": ["network", second_claude],
+    }))
+    result = run(root, "code", "--task", "T9", "--text", "work", "--out", "res.md")
+    assert result.returncode == exit_code, result.stderr
+    assert [call["name"] for call in calls(root)] == ["codex", "codex", "claude", "claude"]
+    attempts = rows(root)
+    assert [row.get("failure_code") for row in attempts] == [
+        "network", "quota", "network", None if exit_code == 0 else "network",
+    ]
+    assert [row.get("retry_of_network", False) for row in attempts] == [False, True, False, True]
+    assert [row["fallback_from"] for row in attempts] == [None, None, "codex", "codex"]
+    assert attempts[-1]["fallback_reason"] == "额度/限流"
+    stats = run(root, "stats")
+    assert stats.returncode == 0, stats.stderr
+    assert {line.split("\t")[1]: line.split("\t")[4] for line in stats.stdout.splitlines()
+            if line.startswith("code\t")} == {"codex": "0", "claude-headless": "1"}
+
+
+@pytest.mark.parametrize("target,executable,name,model,usage", [
+    ("codex", "codex", "codex", None,
+     {"input_tokens": 1200, "output_tokens": 300, "cached_input_tokens": 0}),
+    ("claude-headless", "claude", "claude-usage", "claude-opus-5-5",
+     {"input_tokens": 12, "output_tokens": 34, "cached_input_tokens": 56}),
+    ("gemini-agent", "agy", "agy-usage", "gemini-4-neon-high",
+     {"input_tokens": 89003, "output_tokens": 29861, "cached_input_tokens": 551190}),
+])
+def test_stream_metadata_uses_reported_model_and_usage(workspace, monkeypatch, target, executable, name, model, usage):
+    root, _ = workspace
+    monkeypatch.setenv("FAKE_STREAM", json.dumps({executable: str(FIXTURES / f"{name}.ndjson")}))
+    result = run(root, target, "--task", "T1", "--text", "work")
+    assert result.returncode == 0, result.stderr
+    attempt, = rows(root)
+    assert attempt["usage"] == usage
+    if model is None:
+        assert "model_actual" not in attempt
+    else:
+        assert attempt["model_actual"] == model
+    stats = run(root, "stats")
+    assert "总 token（输入/输出）" in stats.stdout
+    assert f"\t{usage['input_tokens']}/{usage['output_tokens']}\n" in stats.stdout
+
+
+def test_codex_explicit_model_and_partial_usage_when_reported(workspace, monkeypatch):
+    root, _ = workspace
+    stream = root / "events.ndjson"
+    stream.write_text('{"type":"thread.started","thread_id":"t","model":"test-served-model"}\n'
+                      '{"type":"turn.completed","usage":{"output_tokens":0}}\n', encoding="utf-8")
+    monkeypatch.setenv("FAKE_STREAM", json.dumps({"codex": str(stream)}))
+    result = run(root, "codex", "--task", "T1", "--text", "work")
+    assert result.returncode == 0, result.stderr
+    attempt, = rows(root)
+    assert attempt["model_actual"] == "test-served-model"
+    assert attempt["usage"] == {"output_tokens": 0}
+    assert "\t-/0\n" in run(root, "stats").stdout
 
 
 PROGRESS_NOTE = "\n\n每完成一个步骤，往 $TONGCHOU_PROGRESS（"
@@ -412,6 +782,7 @@ def test_cli_timeout_is_recorded_and_never_falls_back(
     assert len(ledger) == 1
     assert ledger[0]["worker"] == worker and ledger[0]["ok"] is False
     assert ledger[0]["error"] == "超时"
+    assert ledger[0]["failure_code"] == "timeout"
     assert "partial output" in Path(ledger[0]["log"]).read_text(encoding="utf-8") or (
         target == "look" and "partial output" in Path(ledger[0]["out"]).read_text(encoding="utf-8")
     )
@@ -757,14 +1128,17 @@ def test_task_pin_matches_hyphen_boundary_and_overrides_project_pin(workspace):
         assert result.returncode == 0, result.stderr
 
     ledger = rows(root)
-    assert [(row["worker"], row.get("pin_scope")) for row in ledger] == [
+    attempts = [row for row in ledger if row["type"] == "dispatch"]
+    assert [(row["worker"], row.get("pin_scope")) for row in attempts] == [
         ("claude-headless", "task"), ("claude-headless", "task"),
         ("codex", None), ("codex", None),
         ("claude-headless", "task"), ("gemini-agent", "project"),
     ]
-    assert ledger[1]["phase"] == "plan"
+    verdict, = [row for row in ledger if row["type"] == "verdict"]
+    assert (verdict["task"], verdict["worker"], verdict["verdict"], verdict["auto"]) == ("T4", "codex", "rework", True)
+    assert attempts[1]["phase"] == "plan"
     assert task_body(calls(root)[1]["prompt"]).startswith("这一轮只读代码、写实施方案：")
-    assert "pinned" not in ledger[2]
+    assert "pinned" not in attempts[2]
 
 
 def test_pinned_quota_failure_stops_without_fallback(workspace, monkeypatch):
@@ -795,6 +1169,7 @@ def test_pinned_review_executes_same_family_with_original_prompt_constraints(wor
     assert result.stdout.splitlines()[:2] == [
         "点名：sonnet（claude-sonnet-5-5）", "复核者和作者同一家（点名）",
     ]
+    assert "待验收 1 条（dispatch.py pending 看明细）" in result.stderr
     assert task_body(calls(root)[-1]["prompt"]) == (
         "Independent review instructions\n\n---\n\n只读任务：请勿修改项目文件。\n\ncheck it"
     )

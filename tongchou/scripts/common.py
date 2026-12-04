@@ -9,8 +9,10 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import tempfile
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import yaml
@@ -22,7 +24,8 @@ KEYS_FILE = Path(os.environ.get("TONGCHOU_KEYS_FILE", Path.home() / ".config" / 
 DEFAULT_POOL = "codex"
 DEFAULT_POOL_FILE = Path.home() / ".config" / "tongchou" / "pool"
 WS_DIRNAME = ".tongchou"
-SUBCOMMANDS = {"batch", "verdict", "stats", "use", "restore", "pin", "unpin"}
+SUBCOMMANDS = {"batch", "verdict", "pending", "stats", "use", "restore", "pin", "unpin"}
+READONLY_ROUTES = {"look", "read-long", "research", "review"}
 PIN_FILENAME = "pin.json"
 VERDICTS = ("pass", "rework", "reject")
 
@@ -270,13 +273,28 @@ def pin_status(ws: Path, routing: dict) -> str | None:
     return None
 
 
-def record(ws: Path, **fields) -> dict:
+def _append_ledger(file, **fields) -> dict:
     row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **fields}
+    file.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return row
+
+
+def record(ws: Path, **fields) -> dict:
     ws.mkdir(parents=True, exist_ok=True)
     with (ws / "ledger.jsonl").open("a", encoding="utf-8") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
-        f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    return row
+        return _append_ledger(f, **fields)
+
+
+def _read_ledger(file, path: Path) -> list[dict]:
+    rows = []
+    for number, line in enumerate(file, start=1):
+        if line.strip():
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError as error:
+                raise SystemExit(f"账本 {path} 第 {number} 行不是有效的 JSON：{error.msg}") from error
+    return rows
 
 
 def read_ledger(ws: Path) -> list[dict]:
@@ -287,13 +305,53 @@ def read_ledger(ws: Path) -> list[dict]:
         return []
     with f:
         fcntl.flock(f, fcntl.LOCK_SH)
-        rows = []
-        for number, line in enumerate(f, start=1):
-            if line.strip():
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError as error:
-                    raise SystemExit(f"账本 {path} 第 {number} 行不是有效的 JSON：{error.msg}") from error
+        return _read_ledger(f, path)
+
+
+def base_task(task: str) -> str:
+    return re.sub(r"-r[0-9]+$", "", task)
+
+
+def pending_dispatches(rows: list[dict]) -> dict[str, dict]:
+    pending = {}
+    for row in rows:
+        task = row.get("task")
+        if not task:
+            continue
+        kind = row.get("type", "dispatch")
+        if kind == "verdict":
+            pending.pop(task, None)
+        elif (kind == "dispatch" and row.get("ok") and row.get("phase") != "plan"
+              and row.get("route") not in READONLY_ROUTES):
+            pending.pop(task, None)
+            pending[task] = row
+    return pending
+
+
+def pending_verdict_rows(
+    rows: list[dict], decide: Callable[[str, dict], tuple[str, str] | None],
+) -> Iterator[dict]:
+    for task, attempt in pending_dispatches(rows).items():
+        decision = decide(base_task(task), attempt)
+        if decision is not None:
+            verdict, note = decision
+            yield dict(type="verdict", task=task, route=attempt.get("route", ""), worker=attempt["worker"],
+                       verdict=verdict, note=note, auto=True)
+
+
+def append_pending_verdicts(ws: Path, decide: Callable[[str, dict], tuple[str, str] | None]) -> list[dict]:
+    """对当前待验收派活追加结论，读和写在同一把账本锁内。"""
+    path = ws / "ledger.jsonl"
+    try:
+        f = path.open("r+", encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    with f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        rows = _read_ledger(f, path)
+        f.seek(0, os.SEEK_END)
+        for fields in pending_verdict_rows(rows, decide):
+            rows.append(_append_ledger(f, **fields))
         return rows
 
 
@@ -332,22 +390,64 @@ def _stream_final_text(obj: dict) -> str | None:
     return None
 
 
+def stream_event(line: str) -> dict | None:
+    if not line.lstrip().startswith("{"):
+        return None
+    try:
+        return json.loads(line)
+    except json.JSONDecodeError:
+        return None
+
+
 def extract_stream_result(stdout: str) -> str:
     """从 Claude / agy 的 stream-json 事件流取最终回答文本；认不出时退回原样 stdout。"""
     try:
         final = None
         for line in stdout.splitlines():
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict):
+            obj = stream_event(line)
+            if obj is not None:
                 text = _stream_final_text(obj)
                 if text is not None:
                     final = text
         return stdout if final is None else final
     except Exception:  # noqa: BLE001 —— 解析失败不能让派活失败
         return stdout
+
+
+def stream_metadata(stdout: str) -> dict:
+    """读取各 CLI 自报的模型和用量。每个 Codex turn 单独计用量。"""
+    metadata = {}
+    usage = {}
+    for line in stdout.splitlines():
+        event = stream_event(line)
+        if event is None:
+            continue
+        kind = event.get("type")
+        reported = None
+        model = None
+        cache_key = "cached_input_tokens"
+        if kind in ("thread.started", "turn.started", "turn.completed"):
+            model = event.get("model")
+            if kind == "turn.completed":
+                reported = event.get("usage")
+        elif kind == "system" and event.get("subtype") == "init":
+            model = event.get("model")
+        elif kind == "result":
+            reported = event.get("usage")
+            cache_key = "cache_read_input_tokens"
+        elif event.get("event") == "init" and isinstance(event.get("init"), dict):
+            model = event["init"].get("model")
+        elif event.get("event") == "result" and isinstance(event.get("result"), dict):
+            reported = event["result"].get("usage")
+            cache_key = "cache_read_tokens"
+        if isinstance(model, str) and model.strip():
+            metadata["model_actual"] = model
+        if isinstance(reported, dict):
+            for key, source in (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
+                                ("cached_input_tokens", cache_key)):
+                value = reported.get(source)
+                if type(value) is int and value >= 0:
+                    usage[key] = usage.get(key, 0) + value if kind == "turn.completed" else value
+    if usage:
+        metadata["usage"] = usage
+    return metadata
